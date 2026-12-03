@@ -1,0 +1,59 @@
+use std::sync::Arc;
+
+use laravel::container::Inject;
+use laravel::http::{Request, Response};
+use serde_json::json;
+
+use crate::http::handlers::{app_error_response, json_ok, parse_json_value};
+use crate::services::triage::TriageEngine;
+
+pub async fn get_config(engine: Inject<Arc<TriageEngine>>) -> Response {
+    let config = engine.get_client_config().await;
+    json_ok(json!({ "ok": true, "config": config }))
+}
+
+pub async fn update_config(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = match parse_json_value(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    match engine.update_config(body).await {
+        Ok(config) => json_ok(json!({ "ok": true, "config": config })),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn test_wazuh(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = match parse_json_value(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    match engine.test_wazuh(Some(body)).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn test_ollama(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = match parse_json_value(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    match engine.test_ollama(Some(body)).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn test_diptera(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = match parse_json_value(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    let url = body.get("url").and_then(|v| v.as_str());
+    let ws = body.get("defaultWorkspace").and_then(|v| v.as_str());
+    match engine.test_diptera(url, ws).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}

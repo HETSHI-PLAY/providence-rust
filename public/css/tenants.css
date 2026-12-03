@@ -1,0 +1,121 @@
+/* ---------- Tenants Dynamic List in Settings ---------- */
+
+.tenant-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 600px;
+  margin-top: 4px;
+}
+
+.tenant-head {
+  padding: 4px 12px 0;
+  background: transparent;
+  border-color: transparent;
+  cursor: default;
+}
+
+.tenant-head span {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tenant-head .tenant-col-name,
+.tenant-head .tenant-col-num {
+  flex: 1;
+}
+
+.tenant-head .tenant-col-act {
+  width: 28px;
+  flex: none;
+}
+
+.tenants-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tenant-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: 8px;
+}
+
+.tenant-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.tenant-row .tenant-del {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  flex: none;
+}
+
+.tenant-row .tenant-del:hover {
+  background: var(--rose-bg);
+  border-color: var(--rose-line);
+  color: var(--rose);
+}
+
+.tenant-row .tenant-del svg {
+  width: 16px;
+  height: 16px;
+}
+
+.case-id-line {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+@media (min-width: 1000px) {
+  .tenant-table {
+    max-width: none;
+  }
+
+  .tenants-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .tenant-row {
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .tenant-row .t-name {
+    flex: 1.35;
+  }
+
+  .tenant-row input[type="text"] {
+    padding: 8px;
+    font-size: 13px;
+  }
+
+  .tenant-row .tenant-del {
+    padding: 8px;
+  }
+}

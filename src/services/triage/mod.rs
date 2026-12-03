@@ -1,0 +1,3127 @@
+pub mod batch24h;
+pub mod grouping;
+pub mod history;
+pub mod models;
+pub mod persistence;
+pub mod polling;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::task::JoinHandle;
+
+use crate::config::ProvidenceConfig;
+use crate::services::exclusions::{
+    derive_exclusion_rule_from_alerts, derive_exclusion_rules_from_alerts, evaluate_exclusions,
+    exclusion_dedup_key, extract_alert_timestamp, extract_http_status, extract_path_candidates,
+    extract_src_ip, json_scalar_string, json_str, normalize_tenant_scope,
+    sanitize_exclusion_rule_struct, sanitize_exclusion_rule_value,
+};
+use crate::services::ollama_client::{
+    AiSuggestExclusionsResult, OllamaClient, TestOllamaResult, severity_label,
+};
+use crate::services::triage::batch24h::resolve_alerts_for_exclusion;
+use crate::services::triage::grouping::{
+    PreGroupOptions, append_semantic_groups_to_list, dismiss_groups_in_list,
+    filter_and_sort_groups, ignore_and_exclude_in_list, merge_groups_in_list,
+    pre_group_by_tenant, remove_alerts_from_group_in_list, resolve_tenant,
+    split_group_alerts_in_list, summarize_counts, summarize_unanalyzed_reasons,
+};
+use crate::services::triage::history::{
+    HandoffBuildInput, PromoteRequest, build_handoff_and_history, collect_alerts_for_promote,
+    prune_handoffs,
+};
+use crate::services::triage::models::{
+    AppError, Batch24hJob, Batch24hSnapshot, Batch24hState, CaseHistoryEntry,
+    ClientServerConfig, DipteraConfig, ExcludedRuleHit, ExclusionRule, HandoffPayload,
+    HistoryQuery, LiveFeedItem, LiveFeedQuery, LiveFeedResponse, MAX_ACTIVE_GROUPS,
+    MAX_CASE_HISTORY, MAX_SEEN_IDS, OllamaConfig, PollWindow, QueueFilters, QueueSnapshot,
+    ServerConfig, StatsSummary, StatsVerdicts, StoredHandoff, TenantStatRow,
+    TriageState, TriageStatsResponse, VerdictStatBucket, WazuhConfig, WorkerStatusSnapshot,
+    default_exclusion_rules, default_ollama_model, format_ms_iso, now_iso, now_ms, parse_iso_ms,
+};
+use crate::services::triage::persistence::{read_json_safe, trim_seen_ids, write_json_atomic};
+use crate::services::triage::polling::{
+    collect_seen_ids, extract_newest_timestamp, poll_range_ms, resolve_poll_window,
+    run_ai_on_tenant_buckets, severity_bounds,
+};
+use crate::services::wazuh_client::{
+    FetchByIdsResult, QueryWazuhParams, TestWazuhResult, fetch_wazuh_by_ids,
+    query_wazuh_alerts, request_json, test_wazuh_connection,
+};
+
+#[derive(Debug, Clone)]
+pub struct SseMessage {
+    pub event: &'static str,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollOnceInput {
+    #[serde(default)]
+    pub range: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatchUpInput {
+    #[serde(default)]
+    pub since_iso: Option<String>,
+    #[serde(default)]
+    pub enable_worker: Option<bool>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
+    #[serde(default)]
+    pub max_pages: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReanalyzeInput {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub enable_ai: Option<bool>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Batch24hRunInput {
+    #[serde(default)]
+    pub range: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub size: Option<usize>,
+    #[serde(default)]
+    pub tenant_filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoreAndExcludeInput {
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub alert_ids: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestExclusionInput {
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub alert_ids: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryListResponse {
+    pub ok: bool,
+    pub total: usize,
+    pub items: Vec<CaseHistoryEntry>,
+}
+
+pub struct TriageEngine {
+    data_dir: PathBuf,
+    config: RwLock<ServerConfig>,
+    state: RwLock<TriageState>,
+    batch24h: RwLock<Batch24hState>,
+    case_history: RwLock<Vec<CaseHistoryEntry>>,
+    handoffs: RwLock<HashMap<String, StoredHandoff>>,
+    ollama: OllamaClient,
+    poll_lock: Mutex<()>,
+    batch24h_lock: Mutex<()>,
+    poll_epoch: AtomicU64,
+    batch24h_epoch: AtomicU64,
+    scheduler_handle: Mutex<Option<JoinHandle<()>>>,
+    sse_tx: broadcast::Sender<SseMessage>,
+}
+
+impl TriageEngine {
+    pub fn new(prov_cfg: &ProvidenceConfig) -> Arc<Self> {
+        let data_dir = PathBuf::from(&prov_cfg.data_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+
+        let config_path = data_dir.join("triage_config.json");
+        let state_path = data_dir.join("triage_state.json");
+        let batch_path = data_dir.join("batch24h_state.json");
+        let history_path = data_dir.join("case_history.json");
+
+        let mut cfg: ServerConfig = read_json_safe(&config_path).unwrap_or_else(|| ServerConfig {
+            worker_enabled: false,
+            ai_enabled: true,
+            diptera: DipteraConfig {
+                url: prov_cfg.diptera_url.clone(),
+                default_workspace: prov_cfg.default_workspace.clone(),
+            },
+            known_tenants: prov_cfg.known_tenants.clone(),
+            wazuh: WazuhConfig::default(),
+            ollama: OllamaConfig::default(),
+            exclusion_rules: default_exclusion_rules(),
+            updated_at: None,
+        });
+
+        if cfg.diptera.default_workspace.trim().is_empty() {
+            cfg.diptera.default_workspace = prov_cfg.default_workspace.clone();
+        }
+        if cfg.ollama.model.trim().is_empty() {
+            cfg.ollama.model = default_ollama_model();
+        }
+        if cfg.wazuh.poll_interval_min == 0 {
+            cfg.wazuh.poll_interval_min = 3;
+        }
+        if cfg.wazuh.live_refresh_sec == 0 {
+            cfg.wazuh.live_refresh_sec = 10;
+        }
+        cfg.exclusion_rules = cfg
+            .exclusion_rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| sanitize_exclusion_rule_struct(r.clone(), i))
+            .collect();
+
+        let mut state: TriageState = read_json_safe(&state_path).unwrap_or_default();
+        state.worker_status.running = false;
+        state.worker_status.phase = "idle".into();
+        state.worker_status.ai_active = cfg.ai_enabled;
+        state.worker_status.ai_model = cfg.ollama.model.clone();
+
+        let mut batch24h: Batch24hState = read_json_safe(&batch_path).unwrap_or_default();
+        if batch24h.job.running {
+            batch24h.job.running = false;
+            batch24h.job.phase = "idle".into();
+            batch24h.job.message = "Siap menarik alert 24 jam terakhir".into();
+        }
+
+        let case_history: Vec<CaseHistoryEntry> =
+            read_json_safe(&history_path).unwrap_or_default();
+
+        let (sse_tx, _) = broadcast::channel(128);
+
+        Arc::new(Self {
+            data_dir,
+            config: RwLock::new(cfg),
+            state: RwLock::new(state),
+            batch24h: RwLock::new(batch24h),
+            case_history: RwLock::new(case_history),
+            handoffs: RwLock::new(HashMap::new()),
+            ollama: OllamaClient::new(),
+            poll_lock: Mutex::new(()),
+            batch24h_lock: Mutex::new(()),
+            poll_epoch: AtomicU64::new(1),
+            batch24h_epoch: AtomicU64::new(1),
+            scheduler_handle: Mutex::new(None),
+            sse_tx,
+        })
+    }
+
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<SseMessage> {
+        self.sse_tx.subscribe()
+    }
+
+    async fn emit_state_event(&self) {
+        if self.sse_tx.receiver_count() == 0 {
+            return;
+        }
+        let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+        if let Ok(json_str) = serde_json::to_string(&snap) {
+            let _ = self.sse_tx.send(SseMessage {
+                event: "state",
+                data: json_str,
+            });
+        }
+    }
+
+    async fn emit_worker_event(&self) {
+        if self.sse_tx.receiver_count() == 0 {
+            return;
+        }
+        let ws = self.get_worker_status().await;
+        if let Ok(json_str) = serde_json::to_string(&ws) {
+            let _ = self.sse_tx.send(SseMessage {
+                event: "worker",
+                data: json_str,
+            });
+        }
+    }
+
+    async fn emit_batch24h_event(&self) {
+        if self.sse_tx.receiver_count() == 0 {
+            return;
+        }
+        let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+        if let Ok(json_str) = serde_json::to_string(&snap) {
+            let _ = self.sse_tx.send(SseMessage {
+                event: "batch24h",
+                data: json_str,
+            });
+        }
+    }
+
+    async fn save_config(&self, cfg: &ServerConfig) {
+        let path = self.data_dir.join("triage_config.json");
+        let _ = write_json_atomic(&path, cfg);
+    }
+
+    async fn save_state(&self, st: &TriageState) {
+        let path = self.data_dir.join("triage_state.json");
+        let _ = write_json_atomic(&path, st);
+    }
+
+    async fn save_batch24h(&self, b: &Batch24hState) {
+        let path = self.data_dir.join("batch24h_state.json");
+        let _ = write_json_atomic(&path, b);
+    }
+
+    async fn save_history(&self, hist: &[CaseHistoryEntry]) {
+        let path = self.data_dir.join("case_history.json");
+        let _ = write_json_atomic(&path, &hist);
+    }
+
+    pub async fn apply_scheduler(self: &Arc<Self>) {
+        let (worker_enabled, interval_min) = {
+            let cfg = self.config.read().await;
+            (cfg.worker_enabled, cfg.wazuh.poll_interval_min.clamp(1, 1440))
+        };
+
+        let mut handle_guard = self.scheduler_handle.lock().await;
+        if let Some(old) = handle_guard.take() {
+            old.abort();
+        }
+
+        if !worker_enabled {
+            self.state.write().await.worker_status.next_poll_at = None;
+            return;
+        }
+
+        let next_at = format_ms_iso(now_ms() + (interval_min as i64 * 60_000));
+        self.state.write().await.worker_status.next_poll_at = Some(next_at);
+
+        let engine = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let interval_dur = Duration::from_secs(interval_min * 60);
+            loop {
+                tokio::time::sleep(interval_dur).await;
+                if !engine.config.read().await.worker_enabled {
+                    break;
+                }
+                let _ = engine.poll_once(PollOnceInput::default()).await;
+                let cur_min = engine
+                    .config
+                    .read()
+                    .await
+                    .wazuh
+                    .poll_interval_min
+                    .clamp(1, 1440);
+                let next = format_ms_iso(now_ms() + (cur_min as i64 * 60_000));
+                engine.state.write().await.worker_status.next_poll_at = Some(next);
+            }
+        });
+        *handle_guard = Some(handle);
+    }
+
+    pub async fn stop_scheduler(&self) {
+        let mut handle_guard = self.scheduler_handle.lock().await;
+        if let Some(old) = handle_guard.take() {
+            old.abort();
+        }
+    }
+
+    pub async fn get_client_config(&self) -> ClientServerConfig {
+        let cfg = self.config.read().await;
+        ClientServerConfig::from(&*cfg)
+    }
+
+    pub async fn update_config(
+        self: &Arc<Self>,
+        patch: Value,
+    ) -> Result<ClientServerConfig, AppError> {
+        let Some(obj) = patch.as_object() else {
+            return Err(AppError::bad_request(
+                "Body konfigurasi harus berupa JSON object.",
+            ));
+        };
+
+        let mut should_poll_now = false;
+        let snapshot = {
+            let mut cfg = self.config.write().await;
+
+            if let Some(v) = obj.get("workerEnabled").and_then(Value::as_bool) {
+                if v && !cfg.worker_enabled {
+                    should_poll_now = true;
+                }
+                cfg.worker_enabled = v;
+            }
+            if let Some(v) = obj.get("aiEnabled").and_then(Value::as_bool) {
+                cfg.ai_enabled = v;
+            }
+            if let Some(dip) = obj.get("diptera").and_then(Value::as_object) {
+                if let Some(u) = dip.get("url").and_then(Value::as_str) {
+                    cfg.diptera.url = u.trim().trim_end_matches('/').to_owned();
+                }
+                if let Some(ws) = dip.get("defaultWorkspace").and_then(Value::as_str) {
+                    let s = ws.trim();
+                    cfg.diptera.default_workspace = if s.is_empty() {
+                        "asoc".into()
+                    } else {
+                        s.to_owned()
+                    };
+                }
+            }
+            if let Some(kt) = obj.get("knownTenants").and_then(Value::as_array) {
+                let mut tenants = Vec::new();
+                for item in kt {
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim().to_ascii_lowercase();
+                        if !t.is_empty() && !tenants.contains(&t) {
+                            tenants.push(t);
+                        }
+                    }
+                }
+                cfg.known_tenants = tenants;
+            }
+            if let Some(w) = obj.get("wazuh").and_then(Value::as_object) {
+                if let Some(u) = w.get("url").and_then(Value::as_str) {
+                    cfg.wazuh.url = u.trim().trim_end_matches('/').to_owned();
+                }
+                if let Some(ip) = w.get("indexPattern").and_then(Value::as_str) {
+                    let s = ip.trim();
+                    if !s.is_empty() {
+                        cfg.wazuh.index_pattern = s.to_owned();
+                    }
+                }
+                if let Some(u) = w.get("username").and_then(Value::as_str) {
+                    cfg.wazuh.username = u.trim().to_owned();
+                }
+                if w.get("clearPassword").and_then(Value::as_bool).unwrap_or(false) {
+                    cfg.wazuh.password.clear();
+                } else if let Some(p) = w.get("password").and_then(Value::as_str)
+                    && !p.is_empty()
+                {
+                    cfg.wazuh.password = p.to_owned();
+                }
+                if let Some(b) = w.get("allowSelfSigned").and_then(Value::as_bool) {
+                    cfg.wazuh.allow_self_signed = b;
+                }
+                if let Some(sp) = w.get("severityPreset").and_then(Value::as_str) {
+                    let s = sp.trim().to_ascii_lowercase();
+                    if !s.is_empty() {
+                        cfg.wazuh.severity_preset = s;
+                    }
+                }
+                if let Some(mn) = w.get("minRuleLevel").and_then(Value::as_i64) {
+                    cfg.wazuh.min_rule_level = mn.clamp(0, 15);
+                }
+                if let Some(mx) = w.get("maxRuleLevel").and_then(Value::as_i64) {
+                    cfg.wazuh.max_rule_level = mx.clamp(0, 15);
+                }
+                let (lo, hi) = severity_bounds(
+                    &cfg.wazuh.severity_preset,
+                    cfg.wazuh.min_rule_level,
+                    cfg.wazuh.max_rule_level,
+                );
+                cfg.wazuh.min_rule_level = lo;
+                cfg.wazuh.max_rule_level = hi;
+
+                if let Some(pi) = w.get("pollIntervalMin").and_then(Value::as_u64) {
+                    cfg.wazuh.poll_interval_min = pi.clamp(1, 1440);
+                }
+                if let Some(lr) = w.get("liveRefreshSec").and_then(Value::as_u64) {
+                    cfg.wazuh.live_refresh_sec = lr.clamp(5, 3600);
+                }
+                if let Some(tm) = w.get("tenantMapping").and_then(Value::as_object) {
+                    let mut map = BTreeMap::new();
+                    for (k, val) in tm {
+                        let pat = k.trim();
+                        if let Some(target) = val.as_str().map(str::trim)
+                            && !pat.is_empty()
+                            && !target.is_empty()
+                        {
+                            map.insert(pat.to_owned(), target.to_owned());
+                        }
+                    }
+                    cfg.wazuh.tenant_mapping = map;
+                }
+            }
+            if let Some(o) = obj.get("ollama").and_then(Value::as_object) {
+                if let Some(u) = o.get("baseUrl").and_then(Value::as_str) {
+                    let s = u.trim().trim_end_matches('/');
+                    if !s.is_empty() {
+                        cfg.ollama.base_url = s.to_owned();
+                    }
+                }
+                if let Some(m) = o.get("model").and_then(Value::as_str) {
+                    let s = m.trim();
+                    if !s.is_empty() {
+                        cfg.ollama.model = s.to_owned();
+                    }
+                }
+                if let Some(v) = o.get("temperature").and_then(Value::as_f64) {
+                    cfg.ollama.temperature = v.clamp(0.0, 2.0);
+                }
+                if let Some(v) = o.get("numCtx").and_then(Value::as_u64) {
+                    cfg.ollama.num_ctx = (v as u32).clamp(1024, 65536);
+                }
+                if let Some(v) = o.get("numPredict").and_then(Value::as_u64) {
+                    cfg.ollama.num_predict = (v as u32).clamp(256, 16384);
+                }
+                if let Some(v) = o.get("topP").and_then(Value::as_f64) {
+                    cfg.ollama.top_p = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = o.get("topK").and_then(Value::as_u64) {
+                    cfg.ollama.top_k = (v as u32).clamp(1, 200);
+                }
+                if let Some(v) = o.get("repeatPenalty").and_then(Value::as_f64) {
+                    cfg.ollama.repeat_penalty = v.clamp(0.8, 2.0);
+                }
+                if let Some(v) = o.get("microBatchSize").and_then(Value::as_u64) {
+                    cfg.ollama.micro_batch_size = (v as usize).clamp(1, 20);
+                }
+                if let Some(v) = o.get("timeoutSec").and_then(Value::as_u64) {
+                    cfg.ollama.timeout_sec = v.clamp(10, 600);
+                }
+                if let Some(v) = o.get("keepAlive").and_then(Value::as_str) {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        cfg.ollama.keep_alive = s.to_owned();
+                    }
+                }
+                if let Some(v) = o.get("think").and_then(Value::as_bool) {
+                    cfg.ollama.think = v;
+                }
+                if let Some(v) = o.get("useJsonSchema").and_then(Value::as_bool) {
+                    cfg.ollama.use_json_schema = v;
+                }
+                if let Some(v) = o.get("systemPrompt").and_then(Value::as_str) {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        cfg.ollama.system_prompt = s.to_owned();
+                    }
+                }
+            }
+            if let Some(rules) = obj.get("exclusionRules").and_then(Value::as_array) {
+                let mut seen_keys = HashSet::new();
+                let mut clean = Vec::new();
+                for (i, rv) in rules.iter().enumerate() {
+                    if let Some(san) = sanitize_exclusion_rule_value(rv, i) {
+                        let key = exclusion_dedup_key(&san);
+                        if seen_keys.insert(key) {
+                            clean.push(san);
+                        }
+                    }
+                }
+                cfg.exclusion_rules = clean;
+            }
+
+            cfg.updated_at = Some(now_iso());
+            self.save_config(&cfg).await;
+
+            let mut st = self.state.write().await;
+            if cfg.worker_enabled {
+                st.worker_paused_at = None;
+            } else if st.worker_paused_at.is_none() {
+                st.worker_paused_at = Some(now_iso());
+            }
+            st.worker_status.ai_active = cfg.ai_enabled;
+            st.worker_status.ai_model = cfg.ollama.model.clone();
+            self.save_state(&st).await;
+
+            ClientServerConfig::from(&*cfg)
+        };
+
+        self.apply_scheduler().await;
+        if should_poll_now && !snapshot.wazuh.url.is_empty() {
+            let engine = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = engine.poll_once(PollOnceInput::default()).await;
+            });
+        }
+        self.emit_worker_event().await;
+        self.emit_state_event().await;
+        Ok(snapshot)
+    }
+
+    pub async fn test_wazuh(&self, override_cfg: Option<Value>) -> Result<TestWazuhResult, AppError> {
+        let mut w = self.config.read().await.wazuh.clone();
+        if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
+            let inner = ov.get("wazuh").and_then(Value::as_object).unwrap_or(&ov);
+            if let Some(u) = inner.get("url").and_then(Value::as_str) {
+                w.url = u.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(ip) = inner.get("indexPattern").and_then(Value::as_str)
+                && !ip.trim().is_empty()
+            {
+                w.index_pattern = ip.trim().to_owned();
+            }
+            if let Some(u) = inner.get("username").and_then(Value::as_str) {
+                w.username = u.trim().to_owned();
+            }
+            if let Some(p) = inner.get("password").and_then(Value::as_str)
+                && !p.is_empty()
+            {
+                w.password = p.to_owned();
+            }
+            if let Some(b) = inner.get("allowSelfSigned").and_then(Value::as_bool) {
+                w.allow_self_signed = b;
+            }
+        }
+        test_wazuh_connection(&w).await
+    }
+
+    pub async fn test_ollama(
+        &self,
+        override_cfg: Option<Value>,
+    ) -> Result<TestOllamaResult, AppError> {
+        let mut o = self.config.read().await.ollama.clone();
+        if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
+            let inner = ov.get("ollama").and_then(Value::as_object).unwrap_or(&ov);
+            if let Some(u) = inner.get("baseUrl").and_then(Value::as_str)
+                && !u.trim().is_empty()
+            {
+                o.base_url = u.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(m) = inner.get("model").and_then(Value::as_str)
+                && !m.trim().is_empty()
+            {
+                o.model = m.trim().to_owned();
+            }
+        }
+        self.ollama.test_connection(&o).await
+    }
+
+    pub async fn test_diptera(
+        &self,
+        url_override: Option<&str>,
+        workspace_override: Option<&str>,
+    ) -> Result<Value, AppError> {
+        let cfg = self.config.read().await.diptera.clone();
+        let raw_url = url_override.unwrap_or(&cfg.url).trim().trim_end_matches('/');
+        if raw_url.is_empty() {
+            return Err(AppError::bad_request("URL Diptera belum dikonfigurasi."));
+        }
+        let ws = workspace_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.default_workspace);
+        let started = now_ms();
+        let health_url = format!("{raw_url}/api/health");
+        let fallback_url = format!("{raw_url}/healthz");
+
+        let resp = match request_json(&health_url, reqwest::Method::GET, None, false, 8_000, None)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                request_json(&fallback_url, reqwest::Method::GET, None, false, 8_000, None).await?
+            }
+        };
+
+        Ok(json!({
+            "ok": true,
+            "url": raw_url,
+            "workspace": ws,
+            "status": resp.0,
+            "latencyMs": (now_ms() - started).max(0),
+            "details": resp.1
+        }))
+    }
+
+    pub async fn get_worker_status(&self) -> WorkerStatusSnapshot {
+        let cfg = self.config.read().await;
+        let st = self.state.read().await;
+        let unanalyzed_count = st.groups.iter().filter(|g| g.unanalyzed).count();
+        WorkerStatusSnapshot {
+            running: st.worker_status.running,
+            phase: st.worker_status.phase.clone(),
+            phase_message: st.worker_status.phase_message.clone(),
+            ai_active: cfg.ai_enabled,
+            ai_model: cfg.ollama.model.clone(),
+            active_tenant: st.worker_status.active_tenant.clone(),
+            fetched_count: st.worker_status.fetched_count,
+            excluded_count: st.worker_status.excluded_count,
+            candidate_count: st.worker_status.candidate_count,
+            analyzed_count: st.worker_status.analyzed_count,
+            processed_chunks: st.worker_status.processed_chunks,
+            total_chunks: st.worker_status.total_chunks,
+            last_duration_ms: st.worker_status.last_duration_ms,
+            last_poll_at: st.worker_status.last_poll_at.clone(),
+            last_success_at: st.worker_status.last_success_at.clone(),
+            last_error: st.worker_status.last_error.clone(),
+            last_batch_count: st.worker_status.last_batch_count,
+            last_excluded_count: st.worker_status.last_excluded_count,
+            last_analyzed_count: st.worker_status.last_analyzed_count,
+            next_poll_at: st.worker_status.next_poll_at.clone(),
+            worker_enabled: cfg.worker_enabled,
+            ai_enabled: cfg.ai_enabled,
+            worker_paused_at: st.worker_paused_at.clone(),
+            unanalyzed_count,
+            ollama_configured: !cfg.ollama.base_url.trim().is_empty()
+                && !cfg.ollama.model.trim().is_empty(),
+            wazuh_configured: !cfg.wazuh.url.trim().is_empty(),
+        }
+    }
+
+    pub async fn get_queue_snapshot(&self, filters: QueueFilters) -> QueueSnapshot {
+        let cfg = self.config.read().await;
+        let st = self.state.read().await;
+        let hist_count = self.case_history.read().await.len();
+
+        let counts = summarize_counts(&st.groups);
+        let unanalyzed_count = st.groups.iter().filter(|g| g.unanalyzed).count();
+        let unanalyzed_reasons = summarize_unanalyzed_reasons(&st.groups);
+
+        let mut tenants_set: HashSet<String> = HashSet::new();
+        for t in &cfg.known_tenants {
+            if !t.is_empty() {
+                tenants_set.insert(t.to_ascii_lowercase());
+            }
+        }
+        for g in &st.groups {
+            if !g.tenant_mapped.is_empty() {
+                tenants_set.insert(g.tenant_mapped.to_ascii_lowercase());
+            }
+        }
+        let mut tenants: Vec<String> = tenants_set.into_iter().collect();
+        tenants.sort();
+
+        let filtered_groups = filter_and_sort_groups(&st.groups, &filters);
+        let enabled_ex = cfg.exclusion_rules.iter().filter(|r| r.enabled).count();
+
+        let ws = WorkerStatusSnapshot {
+            running: st.worker_status.running,
+            phase: st.worker_status.phase.clone(),
+            phase_message: st.worker_status.phase_message.clone(),
+            ai_active: cfg.ai_enabled,
+            ai_model: cfg.ollama.model.clone(),
+            active_tenant: st.worker_status.active_tenant.clone(),
+            fetched_count: st.worker_status.fetched_count,
+            excluded_count: st.worker_status.excluded_count,
+            candidate_count: st.worker_status.candidate_count,
+            analyzed_count: st.worker_status.analyzed_count,
+            processed_chunks: st.worker_status.processed_chunks,
+            total_chunks: st.worker_status.total_chunks,
+            last_duration_ms: st.worker_status.last_duration_ms,
+            last_poll_at: st.worker_status.last_poll_at.clone(),
+            last_success_at: st.worker_status.last_success_at.clone(),
+            last_error: st.worker_status.last_error.clone(),
+            last_batch_count: st.worker_status.last_batch_count,
+            last_excluded_count: st.worker_status.last_excluded_count,
+            last_analyzed_count: st.worker_status.last_analyzed_count,
+            next_poll_at: st.worker_status.next_poll_at.clone(),
+            worker_enabled: cfg.worker_enabled,
+            ai_enabled: cfg.ai_enabled,
+            worker_paused_at: st.worker_paused_at.clone(),
+            unanalyzed_count,
+            ollama_configured: !cfg.ollama.base_url.trim().is_empty()
+                && !cfg.ollama.model.trim().is_empty(),
+            wazuh_configured: !cfg.wazuh.url.trim().is_empty(),
+        };
+
+        QueueSnapshot {
+            ok: true,
+            worker_enabled: cfg.worker_enabled,
+            ai_enabled: cfg.ai_enabled,
+            worker_paused_at: st.worker_paused_at.clone(),
+            unanalyzed_count,
+            unanalyzed_reasons,
+            worker_status: ws,
+            watermark_timestamp: st.watermark_timestamp.clone(),
+            counts,
+            tenants,
+            groups: filtered_groups,
+            history_count: hist_count,
+            exclusion_rules_count: cfg.exclusion_rules.len(),
+            enabled_exclusion_rules_count: enabled_ex,
+        }
+    }
+
+    pub async fn get_batch24h_snapshot(&self, filters: QueueFilters) -> Batch24hSnapshot {
+        let cfg = self.config.read().await;
+        let b = self.batch24h.read().await;
+        let counts = summarize_counts(&b.groups);
+        let unanalyzed_count = b.groups.iter().filter(|g| g.unanalyzed).count();
+        let unanalyzed_reasons = summarize_unanalyzed_reasons(&b.groups);
+
+        let mut tenants_set: HashSet<String> = HashSet::new();
+        for g in &b.groups {
+            if !g.tenant_mapped.is_empty() {
+                tenants_set.insert(g.tenant_mapped.to_ascii_lowercase());
+            }
+        }
+        let mut tenants: Vec<String> = tenants_set.into_iter().collect();
+        tenants.sort();
+
+        Batch24hSnapshot {
+            ok: true,
+            worker_enabled: cfg.worker_enabled,
+            ai_enabled: cfg.ai_enabled,
+            unanalyzed_count,
+            unanalyzed_reasons,
+            job: b.job.clone(),
+            counts,
+            tenants,
+            groups: filter_and_sort_groups(&b.groups, &filters),
+        }
+    }
+
+    pub async fn get_triage_stats(&self) -> TriageStatsResponse {
+        let cfg = self.config.read().await;
+        let st = self.state.read().await;
+        let hist = self.case_history.read().await;
+        let worker_status = self.get_worker_status().await;
+
+        let mut tp_bucket = VerdictStatBucket {
+            groups: 0,
+            alerts: 0,
+        };
+        let mut rev_bucket = VerdictStatBucket {
+            groups: 0,
+            alerts: 0,
+        };
+        let mut fp_bucket = VerdictStatBucket {
+            groups: 0,
+            alerts: 0,
+        };
+
+        let mut tenant_map: BTreeMap<String, TenantStatRow> = BTreeMap::new();
+        fn ensure_tenant_row<'a>(
+            map: &'a mut BTreeMap<String, TenantStatRow>,
+            name: &str,
+        ) -> &'a mut TenantStatRow {
+            let key = name.trim().to_ascii_lowercase();
+            map.entry(key.clone()).or_insert_with(|| TenantStatRow {
+                tenant: key,
+                active_groups: 0,
+                active_alerts: 0,
+                tp_alerts: 0,
+                review_alerts: 0,
+                fp_alerts: 0,
+                cases_created: 0,
+                case_alerts: 0,
+                exclusion_rules: 0,
+            })
+        }
+
+        for kt in &cfg.known_tenants {
+            if !kt.trim().is_empty() {
+                ensure_tenant_row(&mut tenant_map, kt);
+            }
+        }
+        for r in &cfg.exclusion_rules {
+            if !r.tenant.trim().is_empty() {
+                ensure_tenant_row(&mut tenant_map, &r.tenant).exclusion_rules += 1;
+            }
+        }
+
+        let mut active_queue_alerts = 0usize;
+        for g in &st.groups {
+            let cnt = g.alert_count.max(g.alerts.len());
+            active_queue_alerts += cnt;
+            let tkey = if g.tenant_mapped.trim().is_empty() {
+                "unassigned".to_owned()
+            } else {
+                g.tenant_mapped.trim().to_ascii_lowercase()
+            };
+            let row = ensure_tenant_row(&mut tenant_map, &tkey);
+            row.active_groups += 1;
+            row.active_alerts += cnt;
+
+            match g.verdict.as_str() {
+                "TRUE_POSITIVE" => {
+                    tp_bucket.groups += 1;
+                    tp_bucket.alerts += cnt;
+                    row.tp_alerts += cnt;
+                }
+                "FALSE_POSITIVE" => {
+                    fp_bucket.groups += 1;
+                    fp_bucket.alerts += cnt;
+                    row.fp_alerts += cnt;
+                }
+                _ => {
+                    rev_bucket.groups += 1;
+                    rev_bucket.alerts += cnt;
+                    row.review_alerts += cnt;
+                }
+            }
+        }
+
+        let mut case_alerts = 0usize;
+        for h in hist.iter() {
+            case_alerts += h.alert_count;
+            let tkey = if h.tenant.trim().is_empty() {
+                "unassigned".to_owned()
+            } else {
+                h.tenant.trim().to_ascii_lowercase()
+            };
+            let row = ensure_tenant_row(&mut tenant_map, &tkey);
+            row.cases_created += 1;
+            row.case_alerts += h.alert_count;
+        }
+
+        let mut rule_hits: HashMap<String, ExcludedRuleHit> = HashMap::new();
+        for entry in st.excluded_alert_map.values() {
+            let key = if entry.rule_id.is_empty() {
+                entry.rule_label.clone()
+            } else {
+                entry.rule_id.clone()
+            };
+            let hit = rule_hits.entry(key).or_insert_with(|| {
+                let tenant = cfg
+                    .exclusion_rules
+                    .iter()
+                    .find(|r| r.id == entry.rule_id)
+                    .map(|r| r.tenant.clone())
+                    .unwrap_or_default();
+                ExcludedRuleHit {
+                    rule_id: entry.rule_id.clone(),
+                    rule_label: entry.rule_label.clone(),
+                    tenant,
+                    count: 0,
+                    last_at: entry.at.clone(),
+                }
+            });
+            hit.count += 1;
+            if let Some(ref at) = entry.at
+                && hit.last_at.as_ref().is_none_or(|cur| at > cur)
+            {
+                hit.last_at = Some(at.clone());
+            }
+        }
+        let mut top_excluded_rules: Vec<ExcludedRuleHit> = rule_hits.into_values().collect();
+        top_excluded_rules.sort_by_key(|a| std::cmp::Reverse(a.count));
+        top_excluded_rules.truncate(10);
+
+        let excluded_alerts = st.excluded_alert_map.len();
+        let dismissed_alerts = st.dismissed_alert_ids.len();
+        let ai_triaged_alerts = active_queue_alerts + case_alerts + dismissed_alerts;
+        let total_handled_alerts = ai_triaged_alerts + excluded_alerts;
+        let active_exclusion_rules = cfg.exclusion_rules.iter().filter(|r| r.enabled).count();
+
+        let mut per_tenant: Vec<TenantStatRow> = tenant_map.into_values().collect();
+        per_tenant.sort_by(|a, b| {
+            b.active_alerts
+                .cmp(&a.active_alerts)
+                .then(a.tenant.cmp(&b.tenant))
+        });
+
+        TriageStatsResponse {
+            ok: true,
+            summary: StatsSummary {
+                total_handled_alerts,
+                ai_triaged_alerts,
+                excluded_alerts,
+                case_alerts,
+                cases_created: hist.len(),
+                dismissed_alerts,
+                active_queue_groups: st.groups.len(),
+                active_queue_alerts,
+                active_exclusion_rules,
+                total_exclusion_rules: cfg.exclusion_rules.len(),
+            },
+            verdicts: StatsVerdicts {
+                true_positive: tp_bucket,
+                needs_review: rev_bucket,
+                false_positive: fp_bucket,
+            },
+            per_tenant,
+            top_excluded_rules,
+            worker_enabled: cfg.worker_enabled,
+            ai_enabled: cfg.ai_enabled,
+            worker_status,
+            watermark_timestamp: st.watermark_timestamp.clone(),
+        }
+    }
+
+    pub async fn get_live_feed(&self, query: LiveFeedQuery) -> Result<LiveFeedResponse, AppError> {
+        let cfg = self.config.read().await.clone();
+        if cfg.wazuh.url.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "Wazuh Indexer URL belum dikonfigurasi.",
+            ));
+        }
+
+        let now_val = now_ms();
+        let raw_range = query.range.trim().to_ascii_lowercase();
+        let scope = if query.scope.trim().is_empty() {
+            "watermark".to_owned()
+        } else {
+            query.scope.trim().to_ascii_lowercase()
+        };
+
+        let watermark_ts = self.state.read().await.watermark_timestamp.clone();
+        let (since_iso, until_iso, inclusive_since, resolved_range) =
+            if !query.from.trim().is_empty() {
+                let f_ms = parse_iso_ms(query.from.trim())
+                    .ok_or_else(|| AppError::bad_request("Parameter 'from' tidak valid."))?;
+                let t_ms = if query.to.trim().is_empty() {
+                    now_val
+                } else {
+                    parse_iso_ms(query.to.trim())
+                        .ok_or_else(|| AppError::bad_request("Parameter 'to' tidak valid."))?
+                };
+                (
+                    Some(format_ms_iso(f_ms)),
+                    Some(format_ms_iso(t_ms)),
+                    true,
+                    "custom".to_owned(),
+                )
+            } else if !raw_range.is_empty()
+                && let Some(span_ms) = poll_range_ms(&raw_range)
+            {
+                (
+                    Some(format_ms_iso(now_val - span_ms)),
+                    Some(format_ms_iso(now_val)),
+                    true,
+                    raw_range,
+                )
+            } else if (scope == "watermark" || scope == "since_watermark")
+                && let Some(ref wm) = watermark_ts
+            {
+                (
+                    Some(wm.clone()),
+                    Some(format_ms_iso(now_val)),
+                    true,
+                    "watermark".to_owned(),
+                )
+            } else {
+                let fallback_range = if raw_range.is_empty() {
+                    "1h".to_owned()
+                } else {
+                    raw_range
+                };
+                let span_ms = poll_range_ms(&fallback_range).unwrap_or(60 * 60_000);
+                (
+                    Some(format_ms_iso(now_val - span_ms)),
+                    Some(format_ms_iso(now_val)),
+                    true,
+                    fallback_range,
+                )
+            };
+
+        let (min_level, max_level) = severity_bounds(
+            &cfg.wazuh.severity_preset,
+            cfg.wazuh.min_rule_level,
+            cfg.wazuh.max_rule_level,
+        );
+        let size = if query.size == 0 {
+            500
+        } else {
+            query.size.clamp(1, 1000)
+        };
+
+        let wazuh_res = query_wazuh_alerts(
+            &cfg.wazuh,
+            QueryWazuhParams {
+                since_iso: since_iso.clone(),
+                until_iso: until_iso.clone(),
+                inclusive_since,
+                size,
+                min_level,
+                max_level,
+                sort_order: "desc".into(),
+            },
+        )
+        .await?;
+
+        let st = self.state.read().await;
+        let dismissed_set: HashSet<&str> =
+            st.dismissed_alert_ids.iter().map(String::as_str).collect();
+        let case_set: HashSet<&str> =
+            st.case_created_alert_ids.iter().map(String::as_str).collect();
+
+        let mut alert_to_group: HashMap<&str, (&str, &str, bool)> = HashMap::new();
+        for g in &st.groups {
+            for a in &g.alerts {
+                alert_to_group.insert(
+                    a.alert_id.as_str(),
+                    (g.group_id.as_str(), g.verdict.as_str(), g.unanalyzed),
+                );
+            }
+        }
+
+        let tenant_filter = query.tenant.trim().to_ascii_lowercase();
+        let status_filter = query.status.trim().to_ascii_lowercase();
+        let q_filter = query.q.trim().to_ascii_lowercase();
+
+        let mut items = Vec::with_capacity(wazuh_res.hits.len());
+        let raw_count = wazuh_res.hits.len();
+        for hit in wazuh_res.hits {
+            let raw = &hit.raw_wazuh_alert;
+            let aid = &hit.alert_id;
+            let tenant = resolve_tenant(raw, &cfg.wazuh.tenant_mapping, &cfg.known_tenants);
+            let agent_name = json_str(raw, &["agent", "name"]).unwrap_or("").to_owned();
+            let agent_id = json_scalar_string(raw, &["agent", "id"]).unwrap_or_default();
+            let rule_id = json_scalar_string(raw, &["rule", "id"]).unwrap_or_default();
+            let rule_level = raw
+                .get("rule")
+                .and_then(|r| r.get("level"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let rule_desc = json_str(raw, &["rule", "description"])
+                .unwrap_or("")
+                .to_owned();
+            let src_ip = extract_src_ip(raw);
+            let path = extract_path_candidates(raw).into_iter().next().unwrap_or_default();
+            let http_status = extract_http_status(raw);
+            let full_log = json_str(raw, &["full_log"]).unwrap_or("").to_owned();
+            let timestamp = extract_alert_timestamp(raw);
+
+            let (status_code, status_label, group_id) = if case_set.contains(aid.as_str()) {
+                ("case_created".to_owned(), "Case Created".to_owned(), None)
+            } else if dismissed_set.contains(aid.as_str()) {
+                ("dismissed".to_owned(), "Dismissed".to_owned(), None)
+            } else if let Some(&(gid, verdict, unanalyzed)) = alert_to_group.get(aid.as_str()) {
+                if unanalyzed {
+                    (
+                        "queued_unanalyzed".to_owned(),
+                        "Queued (Unanalyzed)".to_owned(),
+                        Some(gid.to_owned()),
+                    )
+                } else {
+                    let (code, lbl) = match verdict {
+                        "TRUE_POSITIVE" => ("triaged_tp", "TRUE POSITIVE"),
+                        "FALSE_POSITIVE" => ("triaged_fp", "FALSE POSITIVE"),
+                        _ => ("triaged_review", "NEEDS REVIEW"),
+                    };
+                    (code.to_owned(), lbl.to_owned(), Some(gid.to_owned()))
+                }
+            } else if let Some(entry) = st.excluded_alert_map.get(aid) {
+                (
+                    "excluded".to_owned(),
+                    format!("Excluded ({})", entry.rule_label),
+                    None,
+                )
+            } else {
+                let ex = evaluate_exclusions(raw, &cfg.exclusion_rules, &tenant);
+                if ex.excluded {
+                    (
+                        "excluded".to_owned(),
+                        format!("Excluded ({})", ex.rule_label),
+                        None,
+                    )
+                } else {
+                    ("pending".to_owned(), "Belum Diproses".to_owned(), None)
+                }
+            };
+
+            if !tenant_filter.is_empty() && tenant.to_ascii_lowercase() != tenant_filter {
+                continue;
+            }
+            if !status_filter.is_empty() && status_code != status_filter {
+                continue;
+            }
+            if !q_filter.is_empty() {
+                let hay = format!(
+                    "{aid} {tenant} {agent_name} {rule_id} {rule_desc} {src_ip} {path} {full_log}"
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(&q_filter) {
+                    continue;
+                }
+            }
+
+            items.push(LiveFeedItem {
+                alert_id: aid.clone(),
+                timestamp,
+                tenant,
+                agent_name,
+                agent_id,
+                rule_id,
+                rule_level,
+                severity_label: severity_label(rule_level).to_owned(),
+                rule_description: rule_desc,
+                src_ip,
+                path,
+                http_status,
+                full_log,
+                status_code,
+                status_label,
+                group_id,
+                raw_wazuh_alert: hit.raw_wazuh_alert,
+            });
+        }
+
+        let displayed_count = items.len();
+        Ok(LiveFeedResponse {
+            ok: true,
+            total_hits: wazuh_res.total_hits,
+            raw_count,
+            displayed_count,
+            parity_match: raw_count >= wazuh_res.total_hits || wazuh_res.total_hits == 0,
+            scope,
+            range: resolved_range,
+            window: PollWindow {
+                since_iso,
+                until_iso,
+            },
+            watermark_timestamp: watermark_ts,
+            fetched_at: now_iso(),
+            items,
+        })
+    }
+
+    pub async fn control_worker(
+        self: &Arc<Self>,
+        body: Value,
+    ) -> Result<Value, AppError> {
+        let act = body
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        match act.as_str() {
+            "start" | "resume" => {
+                let cfg = self.update_config(json!({ "workerEnabled": true })).await?;
+                let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                Ok(json!({ "ok": true, "config": cfg, "snapshot": snap }))
+            }
+            "pause" | "stop" => {
+                let cfg = self.update_config(json!({ "workerEnabled": false })).await?;
+                let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                Ok(json!({ "ok": true, "config": cfg, "snapshot": snap }))
+            }
+            "ai_on" | "ai_enable" => {
+                let cfg = self.update_config(json!({ "aiEnabled": true })).await?;
+                let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                Ok(json!({ "ok": true, "config": cfg, "snapshot": snap }))
+            }
+            "ai_off" | "ai_disable" => {
+                let cfg = self.update_config(json!({ "aiEnabled": false })).await?;
+                let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                Ok(json!({ "ok": true, "config": cfg, "snapshot": snap }))
+            }
+            "poll_now" | "poll_once" | "poll" => {
+                let input: PollOnceInput = serde_json::from_value(body).unwrap_or_default();
+                self.poll_once(input).await
+            }
+            "catch_up" | "resume_catch_up" => {
+                let mut input: CatchUpInput =
+                    serde_json::from_value(body).unwrap_or_default();
+                if act == "resume_catch_up" {
+                    input.enable_worker = Some(true);
+                }
+                self.catch_up_gap(input).await
+            }
+            "reanalyze_ai" | "reanalyze" => {
+                let input: ReanalyzeInput = serde_json::from_value(body).unwrap_or_default();
+                self.reanalyze_unanalyzed(input).await
+            }
+            _ => Err(AppError::bad_request(
+                "Aksi worker harus start, pause, poll_now, catch_up, resume_catch_up, reanalyze_ai, ai_on, atau ai_off",
+            )),
+        }
+    }
+
+    pub async fn poll_once(self: &Arc<Self>, input: PollOnceInput) -> Result<Value, AppError> {
+        let _guard = self.poll_lock.lock().await;
+        let run_epoch = self.poll_epoch.load(Ordering::SeqCst);
+        let cfg = self.config.read().await.clone();
+        if cfg.wazuh.url.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "Wazuh Indexer URL belum dikonfigurasi.",
+            ));
+        }
+
+        let explicit_from = input.from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let explicit_to = input.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let explicit_range = input.range.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let (window, inclusive_since, advance_watermark) = if let Some(from_raw) = explicit_from {
+            let f_ms = parse_iso_ms(from_raw)
+                .ok_or_else(|| AppError::bad_request("Parameter 'from' tidak valid."))?;
+            let t_ms = if let Some(to_raw) = explicit_to {
+                parse_iso_ms(to_raw)
+                    .ok_or_else(|| AppError::bad_request("Parameter 'to' tidak valid."))?
+            } else {
+                now_ms()
+            };
+            (
+                PollWindow {
+                    since_iso: Some(format_ms_iso(f_ms)),
+                    until_iso: Some(format_ms_iso(t_ms)),
+                },
+                true,
+                false,
+            )
+        } else if let Some(range_raw) = explicit_range
+            && let Some(span_ms) = poll_range_ms(range_raw)
+        {
+            let now_val = now_ms();
+            (
+                PollWindow {
+                    since_iso: Some(format_ms_iso(now_val - span_ms)),
+                    until_iso: Some(format_ms_iso(now_val)),
+                },
+                true,
+                false,
+            )
+        } else {
+            let wm = self.state.read().await.watermark_timestamp.clone();
+            let (win, incl) =
+                resolve_poll_window(wm.as_deref(), now_ms(), cfg.wazuh.poll_interval_min);
+            (win, incl, true)
+        };
+
+        let page_size = input.size.unwrap_or(500).clamp(1, 1000);
+        self.execute_poll_window(&cfg, window, inclusive_since, page_size, advance_watermark, run_epoch)
+            .await
+    }
+
+    pub async fn catch_up_gap(
+        self: &Arc<Self>,
+        input: CatchUpInput,
+    ) -> Result<Value, AppError> {
+        let enable_worker = input.enable_worker.unwrap_or(false);
+        if enable_worker {
+            {
+                let mut cfg = self.config.write().await;
+                cfg.worker_enabled = true;
+                cfg.updated_at = Some(now_iso());
+                self.save_config(&cfg).await;
+            }
+            {
+                let mut st = self.state.write().await;
+                st.worker_paused_at = None;
+                self.save_state(&st).await;
+            }
+            self.apply_scheduler().await;
+        }
+
+        let _guard = self.poll_lock.lock().await;
+        let run_epoch = self.poll_epoch.load(Ordering::SeqCst);
+        let cfg = self.config.read().await.clone();
+        if cfg.wazuh.url.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "Wazuh Indexer URL belum dikonfigurasi.",
+            ));
+        }
+
+        let max_pages = input.max_pages.unwrap_or(10).clamp(1, 20);
+        let page_size = input.page_size.unwrap_or(500).clamp(1, 1000);
+
+        let fallback_since = {
+            let st = self.state.read().await;
+            st.worker_paused_at
+                .clone()
+                .or_else(|| st.worker_status.last_success_at.clone())
+                .or_else(|| st.watermark_timestamp.clone())
+                .unwrap_or_else(|| format_ms_iso(now_ms() - 60 * 60_000))
+        };
+        let initial_since_iso = if let Some(ref s) = input.since_iso
+            && let Some(ms) = parse_iso_ms(s)
+        {
+            format_ms_iso(ms)
+        } else {
+            fallback_since
+        };
+
+        let mut cursor_since = initial_since_iso.clone();
+        let mut total_fetched = 0usize;
+        let mut total_excluded = 0usize;
+        let mut total_analyzed = 0usize;
+        let mut pages = 0usize;
+
+        for page_idx in 0..max_pages {
+            if run_epoch != self.poll_epoch.load(Ordering::SeqCst) {
+                let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                return Ok(json!({
+                    "ok": true,
+                    "aborted": true,
+                    "pages": pages,
+                    "fetchedCount": total_fetched,
+                    "excludedCount": total_excluded,
+                    "analyzedCount": total_analyzed,
+                    "snapshot": snap,
+                    "config": self.get_client_config().await,
+                }));
+            }
+
+            let window = PollWindow {
+                since_iso: Some(cursor_since.clone()),
+                until_iso: Some(format_ms_iso(now_ms())),
+            };
+            let res = self
+                .execute_poll_window(&cfg, window, page_idx == 0, page_size, true, run_epoch)
+                .await?;
+
+            if res.get("aborted").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(res);
+            }
+
+            pages += 1;
+            let pf = res.get("fetchedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let pe = res.get("excludedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let pa = res.get("analyzedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            total_fetched += pf;
+            total_excluded += pe;
+            total_analyzed += pa;
+
+            if pf < page_size {
+                break;
+            }
+            if let Some(wm) = self.state.read().await.watermark_timestamp.clone() {
+                if wm == cursor_since {
+                    break;
+                }
+                cursor_since = wm;
+            } else {
+                break;
+            }
+        }
+
+        {
+            let mut st = self.state.write().await;
+            st.worker_paused_at = None;
+            self.save_state(&st).await;
+        }
+        self.emit_worker_event().await;
+        self.emit_state_event().await;
+
+        let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+        Ok(json!({
+            "ok": true,
+            "sinceIso": initial_since_iso,
+            "pages": pages,
+            "fetchedCount": total_fetched,
+            "excludedCount": total_excluded,
+            "analyzedCount": total_analyzed,
+            "snapshot": snap,
+            "config": self.get_client_config().await,
+        }))
+    }
+
+    async fn execute_poll_window(
+        self: &Arc<Self>,
+        cfg: &ServerConfig,
+        window: PollWindow,
+        inclusive_since: bool,
+        page_size: usize,
+        advance_watermark: bool,
+        run_epoch: u64,
+    ) -> Result<Value, AppError> {
+        let started = now_ms();
+        let started_iso = now_iso();
+        {
+            let mut st = self.state.write().await;
+            st.worker_status.running = true;
+            st.worker_status.phase = "fetching".into();
+            st.worker_status.phase_message = "Menarik alert dari Wazuh Indexer...".into();
+            st.worker_status.ai_active = cfg.ai_enabled;
+            st.worker_status.ai_model = cfg.ollama.model.clone();
+            st.worker_status.active_tenant.clear();
+            st.worker_status.fetched_count = 0;
+            st.worker_status.excluded_count = 0;
+            st.worker_status.candidate_count = 0;
+            st.worker_status.analyzed_count = 0;
+            st.worker_status.processed_chunks = 0;
+            st.worker_status.total_chunks = 0;
+            st.worker_status.last_poll_at = Some(started_iso);
+            st.worker_status.last_error = None;
+        }
+        self.emit_worker_event().await;
+
+        let (min_level, max_level) = severity_bounds(
+            &cfg.wazuh.severity_preset,
+            cfg.wazuh.min_rule_level,
+            cfg.wazuh.max_rule_level,
+        );
+
+        let wazuh_res = match query_wazuh_alerts(
+            &cfg.wazuh,
+            QueryWazuhParams {
+                since_iso: window.since_iso.clone(),
+                until_iso: window.until_iso.clone(),
+                inclusive_since,
+                size: page_size,
+                min_level,
+                max_level,
+                sort_order: "asc".into(),
+            },
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if run_epoch != self.poll_epoch.load(Ordering::SeqCst) {
+                    let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+                    return Ok(json!({
+                        "ok": true,
+                        "aborted": true,
+                        "fetchedCount": 0,
+                        "excludedCount": 0,
+                        "analyzedCount": 0,
+                        "snapshot": snap,
+                    }));
+                }
+                let mut st = self.state.write().await;
+                st.worker_status.running = false;
+                st.worker_status.phase = "error".into();
+                st.worker_status.phase_message = err.message.clone();
+                st.worker_status.last_error = Some(err.message.clone());
+                st.worker_status.last_duration_ms = (now_ms() - started).max(0);
+                self.save_state(&st).await;
+                drop(st);
+                self.emit_worker_event().await;
+                self.emit_state_event().await;
+                return Err(err);
+            }
+        };
+
+        if run_epoch != self.poll_epoch.load(Ordering::SeqCst) {
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            return Ok(json!({
+                "ok": true,
+                "aborted": true,
+                "fetchedCount": 0,
+                "excludedCount": 0,
+                "analyzedCount": 0,
+                "snapshot": snap,
+            }));
+        }
+
+        let fetched_count = wazuh_res.hits.len();
+        let (seen_ids, excluded_map_snap, existing_groups_snap) = {
+            let st = self.state.read().await;
+            let seen = collect_seen_ids(
+                &st.processed_alert_ids,
+                &st.dismissed_alert_ids,
+                &st.case_created_alert_ids,
+                &st.groups,
+            );
+            (
+                seen,
+                st.excluded_alert_map.clone(),
+                st.groups.clone(),
+            )
+        };
+
+        let pre = pre_group_by_tenant(
+            &wazuh_res.hits,
+            PreGroupOptions {
+                skip_seen: true,
+                mutate_exclusions: true,
+                tenant_filter: "",
+                seen_ids: Some(seen_ids),
+                excluded_ids: Some(&excluded_map_snap),
+                tenant_mapping: &cfg.wazuh.tenant_mapping,
+                known_tenants: &cfg.known_tenants,
+                exclusion_rules: &cfg.exclusion_rules,
+            },
+        );
+
+        let candidate_count: usize = pre
+            .by_tenant_buckets
+            .values()
+            .flat_map(|m| m.values())
+            .map(|c| c.alerts.len())
+            .sum();
+
+        {
+            let mut st = self.state.write().await;
+            st.worker_status.fetched_count = fetched_count;
+            st.worker_status.excluded_count = pre.excluded_count;
+            st.worker_status.candidate_count = candidate_count;
+            st.worker_status.phase = if candidate_count > 0 {
+                if cfg.ai_enabled {
+                    "analyzing".into()
+                } else {
+                    "queuing".into()
+                }
+            } else {
+                "idle".into()
+            };
+            st.worker_status.phase_message = if candidate_count == 0 {
+                format!(
+                    "Selesai menarik {fetched_count} alert ({} excluded, 0 kandidat baru).",
+                    pre.excluded_count
+                )
+            } else {
+                format!("{candidate_count} alert kandidat siap diproses.")
+            };
+        }
+        self.emit_worker_event().await;
+
+        let engine_ref = Arc::clone(self);
+        let ai_out = run_ai_on_tenant_buckets(
+            &self.ollama,
+            &cfg.ollama,
+            cfg.ai_enabled,
+            &pre.by_tenant_buckets,
+            &existing_groups_snap,
+            move |prog| {
+                let engine = Arc::clone(&engine_ref);
+                async move {
+                    {
+                        let mut st = engine.state.write().await;
+                        st.worker_status.active_tenant = prog.active_tenant;
+                        st.worker_status.processed_chunks = prog.processed_chunks;
+                        st.worker_status.total_chunks = prog.total_chunks;
+                        st.worker_status.analyzed_count = prog.analyzed_count;
+                        st.worker_status.phase_message = prog.phase_message;
+                    }
+                    engine.emit_worker_event().await;
+                }
+            },
+        )
+        .await;
+
+        if run_epoch != self.poll_epoch.load(Ordering::SeqCst) {
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            return Ok(json!({
+                "ok": true,
+                "aborted": true,
+                "fetchedCount": 0,
+                "excludedCount": 0,
+                "analyzedCount": 0,
+                "snapshot": snap,
+            }));
+        }
+
+        let newest_ts = extract_newest_timestamp(&wazuh_res.hits);
+
+        {
+            let mut st = self.state.write().await;
+            if !ai_out.groups.is_empty() {
+                append_semantic_groups_to_list(&mut st.groups, ai_out.groups);
+                if st.groups.len() > MAX_ACTIVE_GROUPS {
+                    st.groups.truncate(MAX_ACTIVE_GROUPS);
+                }
+            }
+
+            let mut existing_proc: HashSet<String> =
+                st.processed_alert_ids.iter().cloned().collect();
+            for h in &wazuh_res.hits {
+                if existing_proc.insert(h.alert_id.clone()) {
+                    st.processed_alert_ids.push(h.alert_id.clone());
+                }
+            }
+            for (aid, entry) in pre.newly_excluded {
+                st.excluded_alert_map.insert(aid, entry);
+            }
+            trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
+
+            if advance_watermark {
+                if let Some(ref nt) = newest_ts {
+                    st.watermark_timestamp = Some(nt.clone());
+                } else if st.watermark_timestamp.is_none()
+                    && let Some(ref u) = window.until_iso
+                {
+                    st.watermark_timestamp = Some(u.clone());
+                }
+            }
+
+            let dur = (now_ms() - started).max(0);
+            st.worker_status.running = false;
+            st.worker_status.phase = "idle".into();
+            st.worker_status.phase_message = format!(
+                "Poll selesai: {fetched_count} alert, {} excluded, {} dianalisis AI.",
+                pre.excluded_count, ai_out.analyzed_count
+            );
+            st.worker_status.active_tenant.clear();
+            st.worker_status.last_duration_ms = dur;
+            st.worker_status.last_success_at = Some(now_iso());
+            st.worker_status.last_batch_count = fetched_count;
+            st.worker_status.last_excluded_count = pre.excluded_count;
+            st.worker_status.last_analyzed_count = ai_out.analyzed_count;
+            st.worker_status.analyzed_count = ai_out.analyzed_count;
+            self.save_state(&st).await;
+        }
+
+        self.emit_worker_event().await;
+        self.emit_state_event().await;
+
+        let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+        Ok(json!({
+            "ok": true,
+            "fetchedCount": fetched_count,
+            "excludedCount": pre.excluded_count,
+            "analyzedCount": ai_out.analyzed_count,
+            "window": {
+                "sinceIso": window.since_iso,
+                "untilIso": window.until_iso,
+            },
+            "snapshot": snap,
+        }))
+    }
+
+    pub async fn reanalyze_unanalyzed(
+        self: &Arc<Self>,
+        input: ReanalyzeInput,
+    ) -> Result<Value, AppError> {
+        let is_batch = input.source.as_deref() == Some("batch24h");
+        if input.enable_ai.unwrap_or(false) && !self.config.read().await.ai_enabled {
+            {
+                let mut cfg = self.config.write().await;
+                cfg.ai_enabled = true;
+                cfg.updated_at = Some(now_iso());
+                self.save_config(&cfg).await;
+            }
+            self.state.write().await.worker_status.ai_active = true;
+            self.emit_worker_event().await;
+        }
+
+        let cfg = self.config.read().await.clone();
+        if !cfg.ai_enabled {
+            return Err(AppError::bad_request(
+                "AI Ollama masih OFF. Aktifkan AI terlebih dahulu untuk analisis ulang.",
+            ));
+        }
+
+        let _guard = self.poll_lock.lock().await;
+        let filter_ids: HashSet<String> = input
+            .group_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (target_groups, analyzed_existing) = if is_batch {
+            let b = self.batch24h.read().await;
+            let mut un = Vec::new();
+            let mut rest = Vec::new();
+            for g in &b.groups {
+                if g.unanalyzed && (filter_ids.is_empty() || filter_ids.contains(&g.group_id)) {
+                    un.push(g.clone());
+                } else {
+                    rest.push(g.clone());
+                }
+            }
+            (un, rest)
+        } else {
+            let st = self.state.read().await;
+            let mut un = Vec::new();
+            let mut rest = Vec::new();
+            for g in &st.groups {
+                if g.unanalyzed && (filter_ids.is_empty() || filter_ids.contains(&g.group_id)) {
+                    un.push(g.clone());
+                } else {
+                    rest.push(g.clone());
+                }
+            }
+            (un, rest)
+        };
+
+        if target_groups.is_empty() {
+            let snap_val = if is_batch {
+                serde_json::to_value(self.get_batch24h_snapshot(QueueFilters::default()).await)
+                    .unwrap_or(Value::Null)
+            } else {
+                serde_json::to_value(self.get_queue_snapshot(QueueFilters::default()).await)
+                    .unwrap_or(Value::Null)
+            };
+            return Ok(json!({
+                "ok": true,
+                "reanalyzedGroups": 0,
+                "analyzedAlerts": 0,
+                "snapshot": snap_val,
+                "config": self.get_client_config().await,
+            }));
+        }
+
+        let mut all_alerts = Vec::new();
+        for g in &target_groups {
+            all_alerts.extend(g.alerts.clone());
+        }
+
+        let started = now_ms();
+        {
+            let mut st = self.state.write().await;
+            st.worker_status.running = true;
+            st.worker_status.phase = "analyzing".into();
+            st.worker_status.phase_message = format!(
+                "Menganalisis ulang {} grup unanalyzed...",
+                target_groups.len()
+            );
+            st.worker_status.processed_chunks = 0;
+            st.worker_status.total_chunks = 0;
+        }
+        self.emit_worker_event().await;
+
+        let pre = pre_group_by_tenant(
+            &all_alerts,
+            PreGroupOptions {
+                skip_seen: false,
+                mutate_exclusions: false,
+                tenant_filter: "",
+                seen_ids: None,
+                excluded_ids: None,
+                tenant_mapping: &cfg.wazuh.tenant_mapping,
+                known_tenants: &cfg.known_tenants,
+                exclusion_rules: &cfg.exclusion_rules,
+            },
+        );
+
+        let engine_ref = Arc::clone(self);
+        let ai_out = run_ai_on_tenant_buckets(
+            &self.ollama,
+            &cfg.ollama,
+            true,
+            &pre.by_tenant_buckets,
+            &analyzed_existing,
+            move |prog| {
+                let engine = Arc::clone(&engine_ref);
+                async move {
+                    {
+                        let mut st = engine.state.write().await;
+                        st.worker_status.active_tenant = prog.active_tenant;
+                        st.worker_status.processed_chunks = prog.processed_chunks;
+                        st.worker_status.total_chunks = prog.total_chunks;
+                        st.worker_status.analyzed_count = prog.analyzed_count;
+                        st.worker_status.phase_message = prog.phase_message;
+                    }
+                    engine.emit_worker_event().await;
+                }
+            },
+        )
+        .await;
+
+        let target_ids: HashSet<String> =
+            target_groups.iter().map(|g| g.group_id.clone()).collect();
+        let reanalyzed_groups = target_groups.len();
+        let analyzed_alerts = ai_out.analyzed_count;
+
+        if is_batch {
+            {
+                let mut b = self.batch24h.write().await;
+                b.groups.retain(|g| !target_ids.contains(&g.group_id));
+                append_semantic_groups_to_list(&mut b.groups, ai_out.groups);
+                self.save_batch24h(&b).await;
+            }
+            {
+                let mut st = self.state.write().await;
+                st.worker_status.running = false;
+                st.worker_status.phase = "idle".into();
+                st.worker_status.active_tenant.clear();
+                st.worker_status.last_duration_ms = (now_ms() - started).max(0);
+            }
+            self.emit_worker_event().await;
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "reanalyzedGroups": reanalyzed_groups,
+                "analyzedAlerts": analyzed_alerts,
+                "snapshot": snap,
+                "config": self.get_client_config().await,
+            }))
+        } else {
+            {
+                let mut st = self.state.write().await;
+                st.groups.retain(|g| !target_ids.contains(&g.group_id));
+                append_semantic_groups_to_list(&mut st.groups, ai_out.groups);
+                st.worker_status.running = false;
+                st.worker_status.phase = "idle".into();
+                st.worker_status.active_tenant.clear();
+                st.worker_status.last_duration_ms = (now_ms() - started).max(0);
+                st.worker_status.last_analyzed_count = analyzed_alerts;
+                st.worker_status.phase_message = format!(
+                    "Analisis ulang selesai: {analyzed_alerts} alert berhasil dianalisis."
+                );
+                self.save_state(&st).await;
+            }
+            self.emit_worker_event().await;
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "reanalyzedGroups": reanalyzed_groups,
+                "analyzedAlerts": analyzed_alerts,
+                "snapshot": snap,
+                "config": self.get_client_config().await,
+            }))
+        }
+    }
+
+    pub async fn start_batch24h_pull(
+        self: &Arc<Self>,
+        input: Batch24hRunInput,
+    ) -> Result<Value, AppError> {
+        let cfg = self.config.read().await.clone();
+        if cfg.wazuh.url.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "Wazuh Indexer URL belum dikonfigurasi.",
+            ));
+        }
+
+        let range_str = input
+            .range
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("24h")
+            .to_owned();
+        let from_str = input
+            .from
+            .as_deref()
+            .or(input.since.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let to_str = input
+            .to
+            .as_deref()
+            .or(input.until.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let now_val = now_ms();
+        let window = if let Some(f_raw) = from_str {
+            let f_ms = parse_iso_ms(f_raw)
+                .ok_or_else(|| AppError::bad_request("Parameter waktu 'from' tidak valid."))?;
+            let t_ms = if let Some(t_raw) = to_str {
+                parse_iso_ms(t_raw)
+                    .ok_or_else(|| AppError::bad_request("Parameter waktu 'to' tidak valid."))?
+            } else {
+                now_val
+            };
+            PollWindow {
+                since_iso: Some(format_ms_iso(f_ms)),
+                until_iso: Some(format_ms_iso(t_ms)),
+            }
+        } else {
+            let span_ms = poll_range_ms(&range_str).ok_or_else(|| {
+                AppError::bad_request(format!(
+                    "Rentang batch tidak dikenal: {range_str}."
+                ))
+            })?;
+            PollWindow {
+                since_iso: Some(format_ms_iso(now_val - span_ms)),
+                until_iso: Some(format_ms_iso(now_val)),
+            }
+        };
+
+        let max_size = input.size.unwrap_or(500).clamp(10, 1000);
+        let tenant_filter = input
+            .tenant_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let run_epoch = {
+            let mut b = self.batch24h.write().await;
+            if b.job.running {
+                return Err(AppError::conflict(
+                    "Penarikan 24 Jam sedang berjalan. Tunggu selesai atau klik Batalkan.",
+                ));
+            }
+            let next_ep = self.batch24h_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            b.groups.clear();
+            b.job = Batch24hJob {
+                running: true,
+                phase: "fetching".into(),
+                percent: 5,
+                message: "Menarik alert dari Wazuh Indexer…".into(),
+                range: range_str,
+                since_iso: window.since_iso.clone(),
+                until_iso: window.until_iso.clone(),
+                fetched_count: 0,
+                excluded_count: 0,
+                total_candidates: 0,
+                processed_chunks: 0,
+                total_chunks: 0,
+                current_tenant: tenant_filter.clone(),
+                started_at: Some(now_iso()),
+                finished_at: None,
+                error: None,
+            };
+            self.save_batch24h(&b).await;
+            next_ep
+        };
+
+        self.emit_batch24h_event().await;
+        let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            engine
+                .run_batch24h_worker(window, max_size, tenant_filter, run_epoch)
+                .await;
+        });
+
+        Ok(json!({
+            "ok": true,
+            "started": true,
+            "snapshot": snap,
+        }))
+    }
+
+    async fn run_batch24h_worker(
+        self: &Arc<Self>,
+        window: PollWindow,
+        max_size: usize,
+        tenant_filter: Option<String>,
+        run_epoch: u64,
+    ) {
+        let _guard = self.batch24h_lock.lock().await;
+        if run_epoch != self.batch24h_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        let cfg = self.config.read().await.clone();
+        let (min_level, max_level) = severity_bounds(
+            &cfg.wazuh.severity_preset,
+            cfg.wazuh.min_rule_level,
+            cfg.wazuh.max_rule_level,
+        );
+
+        let wazuh_res = match query_wazuh_alerts(
+            &cfg.wazuh,
+            QueryWazuhParams {
+                since_iso: window.since_iso.clone(),
+                until_iso: window.until_iso.clone(),
+                inclusive_since: true,
+                size: max_size,
+                min_level,
+                max_level,
+                sort_order: "desc".into(),
+            },
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if run_epoch != self.batch24h_epoch.load(Ordering::SeqCst) {
+                    return;
+                }
+                let mut b = self.batch24h.write().await;
+                b.job.running = false;
+                b.job.phase = "error".into();
+                b.job.error = Some(err.message.clone());
+                b.job.current_tenant = None;
+                b.job.finished_at = Some(now_iso());
+                b.job.message = format!("Gagal: {}", err.message);
+                self.save_batch24h(&b).await;
+                drop(b);
+                self.emit_batch24h_event().await;
+                return;
+            }
+        };
+
+        if run_epoch != self.batch24h_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let fetched_count = wazuh_res.hits.len();
+        let pre = pre_group_by_tenant(
+            &wazuh_res.hits,
+            PreGroupOptions {
+                skip_seen: false,
+                mutate_exclusions: false,
+                tenant_filter: tenant_filter.as_deref().unwrap_or(""),
+                seen_ids: None,
+                excluded_ids: None,
+                tenant_mapping: &cfg.wazuh.tenant_mapping,
+                known_tenants: &cfg.known_tenants,
+                exclusion_rules: &cfg.exclusion_rules,
+            },
+        );
+        let total_candidates: usize = pre
+            .by_tenant_buckets
+            .values()
+            .flat_map(|m| m.values())
+            .map(|c| c.alerts.len())
+            .sum();
+
+        {
+            let mut b = self.batch24h.write().await;
+            b.job.fetched_count = fetched_count;
+            b.job.excluded_count = pre.excluded_count;
+            b.job.total_candidates = total_candidates;
+            b.job.phase = if total_candidates > 0 {
+                if cfg.ai_enabled {
+                    "analyzing".into()
+                } else {
+                    "queuing".into()
+                }
+            } else {
+                "done".into()
+            };
+            b.job.percent = if total_candidates > 0 { 25 } else { 100 };
+            b.job.message = if total_candidates == 0 {
+                format!(
+                    "Selesai · 0 grup dari {fetched_count} alert (Excluded: {})",
+                    pre.excluded_count
+                )
+            } else {
+                format!("Menganalisis {total_candidates} alert kandidat...")
+            };
+        }
+        self.emit_batch24h_event().await;
+
+        if total_candidates == 0 {
+            let mut b = self.batch24h.write().await;
+            b.groups.clear();
+            b.job.running = false;
+            b.job.phase = "done".into();
+            b.job.percent = 100;
+            b.job.current_tenant = None;
+            b.job.finished_at = Some(now_iso());
+            self.save_batch24h(&b).await;
+            drop(b);
+            self.emit_batch24h_event().await;
+            return;
+        }
+
+        let engine_ref = Arc::clone(self);
+        let ai_out = run_ai_on_tenant_buckets(
+            &self.ollama,
+            &cfg.ollama,
+            cfg.ai_enabled,
+            &pre.by_tenant_buckets,
+            &[],
+            move |prog| {
+                let engine = Arc::clone(&engine_ref);
+                async move {
+                    if run_epoch != engine.batch24h_epoch.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    {
+                        let mut b = engine.batch24h.write().await;
+                        b.job.current_tenant = Some(prog.active_tenant.clone());
+                        b.job.processed_chunks = prog.processed_chunks;
+                        b.job.total_chunks = prog.total_chunks;
+                        let ratio = (prog.processed_chunks * 70)
+                            .checked_div(prog.total_chunks)
+                            .unwrap_or(70);
+                        b.job.percent = (25 + ratio as u32).min(95);
+                        b.job.message = prog.phase_message;
+                    }
+                    engine.emit_batch24h_event().await;
+                }
+            },
+        )
+        .await;
+
+        if run_epoch != self.batch24h_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+
+        {
+            let mut b = self.batch24h.write().await;
+            let mut list = Vec::new();
+            append_semantic_groups_to_list(&mut list, ai_out.groups);
+            b.groups = list;
+            let groups_len = b.groups.len();
+            b.job.running = false;
+            b.job.phase = "done".into();
+            b.job.percent = 100;
+            b.job.current_tenant = None;
+            b.job.finished_at = Some(now_iso());
+            b.job.message = if cfg.ai_enabled {
+                format!(
+                    "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {})",
+                    pre.excluded_count
+                )
+            } else {
+                format!(
+                    "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {} · AI OFF)",
+                    pre.excluded_count
+                )
+            };
+            self.save_batch24h(&b).await;
+        }
+        self.emit_batch24h_event().await;
+    }
+
+    pub async fn cancel_batch24h_pull(&self) -> Value {
+        self.batch24h_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut b = self.batch24h.write().await;
+            b.job.running = false;
+            b.job.phase = "cancelled".into();
+            b.job.current_tenant = None;
+            b.job.finished_at = Some(now_iso());
+            b.job.message = "Penarikan dibatalkan oleh analis".into();
+            self.save_batch24h(&b).await;
+        }
+        self.emit_batch24h_event().await;
+        let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+        json!({ "ok": true, "snapshot": snap })
+    }
+
+    pub async fn clear_batch24h(&self) -> Value {
+        self.batch24h_epoch.fetch_add(1, Ordering::SeqCst);
+        let cleared_groups = {
+            let mut b = self.batch24h.write().await;
+            let cnt = b.groups.len();
+            *b = Batch24hState::default();
+            self.save_batch24h(&b).await;
+            cnt
+        };
+        self.emit_batch24h_event().await;
+        let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+        json!({
+            "ok": true,
+            "clearedGroups": cleared_groups,
+            "snapshot": snap,
+        })
+    }
+
+    pub async fn merge_groups(&self, is_queue: bool, group_ids: &[String]) -> Result<Value, AppError> {
+        let merged = if is_queue {
+            let mut st = self.state.write().await;
+            let (next_list, merged) = merge_groups_in_list(&st.groups, group_ids)?;
+            st.groups = next_list;
+            self.save_state(&st).await;
+            merged
+        } else {
+            let mut b = self.batch24h.write().await;
+            let (next_list, merged) = merge_groups_in_list(&b.groups, group_ids)?;
+            b.groups = next_list;
+            self.save_batch24h(&b).await;
+            merged
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({ "ok": true, "group": merged, "snapshot": snap }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({ "ok": true, "group": merged, "snapshot": snap }))
+        }
+    }
+
+    pub async fn remove_alerts_from_group(
+        &self,
+        is_queue: bool,
+        group_id: &str,
+        alert_ids: &[String],
+    ) -> Result<Value, AppError> {
+        let outcome = if is_queue {
+            let mut st = self.state.write().await;
+            let res = remove_alerts_from_group_in_list(&st.groups, group_id, alert_ids)?;
+            st.groups = res.next_list.clone();
+            let mut seen_dismissed: HashSet<String> =
+                st.dismissed_alert_ids.iter().cloned().collect();
+            for al in &res.removed {
+                if seen_dismissed.insert(al.alert_id.clone()) {
+                    st.dismissed_alert_ids.push(al.alert_id.clone());
+                }
+            }
+            trim_seen_ids(&mut st.dismissed_alert_ids, MAX_SEEN_IDS);
+            self.save_state(&st).await;
+            res
+        } else {
+            let mut b = self.batch24h.write().await;
+            let res = remove_alerts_from_group_in_list(&b.groups, group_id, alert_ids)?;
+            b.groups = res.next_list.clone();
+            self.save_batch24h(&b).await;
+            res
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "removedCount": outcome.removed.len(),
+                "groupRemoved": outcome.group_removed,
+                "group": outcome.group,
+                "snapshot": snap,
+            }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "removedCount": outcome.removed.len(),
+                "groupRemoved": outcome.group_removed,
+                "group": outcome.group,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn split_group_alerts(
+        &self,
+        is_queue: bool,
+        group_id: &str,
+        alert_ids: &[String],
+        incident_title: &str,
+        verdict: &str,
+    ) -> Result<Value, AppError> {
+        let res = if is_queue {
+            let mut st = self.state.write().await;
+            let out = split_group_alerts_in_list(
+                &st.groups,
+                group_id,
+                alert_ids,
+                incident_title,
+                verdict,
+            )?;
+            st.groups = out.next_list.clone();
+            self.save_state(&st).await;
+            out
+        } else {
+            let mut b = self.batch24h.write().await;
+            let out = split_group_alerts_in_list(
+                &b.groups,
+                group_id,
+                alert_ids,
+                incident_title,
+                verdict,
+            )?;
+            b.groups = out.next_list.clone();
+            self.save_batch24h(&b).await;
+            out
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "sourceGroup": res.source_group,
+                "newGroup": res.new_group,
+                "snapshot": snap,
+            }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "sourceGroup": res.source_group,
+                "newGroup": res.new_group,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn dismiss_groups(
+        &self,
+        is_queue: bool,
+        group_ids: &[String],
+        verdict: &str,
+    ) -> Result<Value, AppError> {
+        let dismissed_groups = if is_queue {
+            let mut st = self.state.write().await;
+            let (to_remove, remaining) = dismiss_groups_in_list(&st.groups, group_ids, verdict);
+            let mut seen_dismissed: HashSet<String> =
+                st.dismissed_alert_ids.iter().cloned().collect();
+            let mut seen_proc: HashSet<String> =
+                st.processed_alert_ids.iter().cloned().collect();
+            for grp in &to_remove {
+                for al in &grp.alerts {
+                    if seen_dismissed.insert(al.alert_id.clone()) {
+                        st.dismissed_alert_ids.push(al.alert_id.clone());
+                    }
+                    if seen_proc.insert(al.alert_id.clone()) {
+                        st.processed_alert_ids.push(al.alert_id.clone());
+                    }
+                }
+            }
+            trim_seen_ids(&mut st.dismissed_alert_ids, MAX_SEEN_IDS);
+            trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
+            st.groups = remaining;
+            self.save_state(&st).await;
+            to_remove.len()
+        } else {
+            let mut b = self.batch24h.write().await;
+            let (to_remove, remaining) = dismiss_groups_in_list(&b.groups, group_ids, verdict);
+            b.groups = remaining;
+            self.save_batch24h(&b).await;
+            to_remove.len()
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "dismissedGroups": dismissed_groups,
+                "snapshot": snap,
+            }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "dismissedGroups": dismissed_groups,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn reset_queue(&self, watermark_iso: Option<&str>) -> Value {
+        self.poll_epoch.fetch_add(1, Ordering::SeqCst);
+        let new_watermark = watermark_iso
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| parse_iso_ms(s).map(format_ms_iso))
+            .unwrap_or_else(now_iso);
+
+        let cleared_groups = {
+            let mut st = self.state.write().await;
+            let cleared = st.groups.len();
+            let mut seen_proc: HashSet<String> =
+                st.processed_alert_ids.iter().cloned().collect();
+            let alert_ids: Vec<String> = st
+                .groups
+                .iter()
+                .flat_map(|g| g.alerts.iter().map(|a| a.alert_id.clone()))
+                .collect();
+            for aid in alert_ids {
+                if seen_proc.insert(aid.clone()) {
+                    st.processed_alert_ids.push(aid);
+                }
+            }
+            trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
+            st.groups.clear();
+            st.watermark_timestamp = Some(new_watermark.clone());
+            self.save_state(&st).await;
+            cleared
+        };
+
+        self.emit_state_event().await;
+        let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+        json!({
+            "ok": true,
+            "clearedGroups": cleared_groups,
+            "watermarkTimestamp": new_watermark,
+            "snapshot": snap,
+        })
+    }
+
+    pub async fn purge_database(
+        &self,
+        clear_state: bool,
+        include_history: bool,
+        reset_watermark_to_now: bool,
+    ) -> Value {
+        if clear_state {
+            self.poll_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let (cleared_groups, cleared_processed, cleared_dismissed) = {
+            let mut st = self.state.write().await;
+            let cg = if clear_state { st.groups.len() } else { 0 };
+            let cp = if clear_state {
+                st.processed_alert_ids.len()
+            } else {
+                0
+            };
+            let cd = if clear_state {
+                st.dismissed_alert_ids.len()
+            } else {
+                0
+            };
+            if clear_state {
+                let ai_active = st.worker_status.ai_active;
+                let ai_model = st.worker_status.ai_model.clone();
+                *st = TriageState::default();
+                st.worker_status.ai_active = ai_active;
+                st.worker_status.ai_model = ai_model;
+                if reset_watermark_to_now {
+                    st.watermark_timestamp = Some(now_iso());
+                }
+                self.save_state(&st).await;
+            }
+            (cg, cp, cd)
+        };
+
+        let cleared_history = if include_history {
+            let mut hist = self.case_history.write().await;
+            let ch = hist.len();
+            hist.clear();
+            self.save_history(&hist).await;
+            ch
+        } else {
+            0
+        };
+
+        self.emit_state_event().await;
+        let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+        json!({
+            "ok": true,
+            "clearState": clear_state,
+            "includeHistory": include_history,
+            "clearedGroups": cleared_groups,
+            "clearedProcessed": cleared_processed,
+            "clearedDismissed": cleared_dismissed,
+            "clearedHistory": cleared_history,
+            "snapshot": snap,
+        })
+    }
+
+    pub async fn ignore_and_exclude(
+        &self,
+        is_queue: bool,
+        req: IgnoreAndExcludeInput,
+    ) -> Result<Value, AppError> {
+        let has_explicit = !req.rules.is_empty();
+        let explicit_rules: Option<Vec<Value>> = if has_explicit {
+            let mut parsed = Vec::new();
+            for (i, rv) in req.rules.iter().enumerate() {
+                if let Some(mut san) = sanitize_exclusion_rule_value(rv, i)
+                    && san.enabled
+                {
+                    if san.source == "manual" {
+                        san.source = "auto_ignore".into();
+                    }
+                    san.created_at = Some(now_iso());
+                    if let Ok(v) = serde_json::to_value(&san) {
+                        parsed.push(v);
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                return Err(AppError::bad_request(
+                    "Minimal 1 rule exclude dengan pola valid harus dipilih.",
+                ));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let current_list = if is_queue {
+            self.state.read().await.groups.clone()
+        } else {
+            self.batch24h.read().await.groups.clone()
+        };
+
+        let outcome = {
+            let mut cfg = self.config.write().await;
+            let mut rules_copy = cfg.exclusion_rules.clone();
+            let outcome = ignore_and_exclude_in_list(
+                &current_list,
+                req.group_id.as_deref(),
+                &req.group_ids,
+                &req.alert_ids,
+                explicit_rules.as_deref(),
+                is_queue,
+                |cand| {
+                    let cand_key = exclusion_dedup_key(&cand);
+                    if let Some(existing) = rules_copy
+                        .iter_mut()
+                        .find(|r| exclusion_dedup_key(r) == cand_key)
+                    {
+                        existing.enabled = true;
+                        return Ok((existing.clone(), true));
+                    }
+                    let mut new_rule = cand;
+                    if new_rule.created_at.is_none() {
+                        new_rule.created_at = Some(now_iso());
+                    }
+                    rules_copy.insert(0, new_rule.clone());
+                    Ok((new_rule, false))
+                },
+            )?;
+            cfg.exclusion_rules = rules_copy;
+            cfg.updated_at = Some(now_iso());
+            self.save_config(&cfg).await;
+            outcome
+        };
+
+        if is_queue {
+            {
+                let mut st = self.state.write().await;
+                st.groups = outcome.next_list;
+                let mut seen_proc: HashSet<String> =
+                    st.processed_alert_ids.iter().cloned().collect();
+                for (aid, entry) in outcome.newly_excluded_entries {
+                    st.excluded_alert_map.insert(aid.clone(), entry);
+                    if seen_proc.insert(aid.clone()) {
+                        st.processed_alert_ids.push(aid);
+                    }
+                }
+                trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
+                self.save_state(&st).await;
+            }
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "rulesAdded": outcome.rules_added,
+                "rulesExisting": outcome.rules_existing,
+                "removedGroups": outcome.removed_groups,
+                "removedAlerts": outcome.removed_alerts,
+                "groupRemoved": outcome.group_removed,
+                "snapshot": snap,
+            }))
+        } else {
+            {
+                let mut b = self.batch24h.write().await;
+                b.groups = outcome.next_list;
+                self.save_batch24h(&b).await;
+            }
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "rulesAdded": outcome.rules_added,
+                "rulesExisting": outcome.rules_existing,
+                "removedGroups": outcome.removed_groups,
+                "removedAlerts": outcome.removed_alerts,
+                "groupRemoved": outcome.group_removed,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn suggest_exclusions(
+        &self,
+        is_queue: bool,
+        req: SuggestExclusionInput,
+    ) -> Result<Value, AppError> {
+        let list = if is_queue {
+            self.state.read().await.groups.clone()
+        } else {
+            self.batch24h.read().await.groups.clone()
+        };
+        let (alerts, tenant, title) = resolve_alerts_for_exclusion(
+            &list,
+            req.group_id.as_deref(),
+            &req.group_ids,
+            &req.alert_ids,
+        )?;
+        let raw_values: Vec<Value> = alerts
+            .iter()
+            .map(|a| a.raw_wazuh_alert.clone())
+            .collect();
+        let rules = derive_exclusion_rules_from_alerts(&raw_values, &title, &tenant);
+        Ok(json!({
+            "ok": true,
+            "tenant": tenant,
+            "rules": rules,
+        }))
+    }
+
+    pub async fn ai_suggest_exclusions(
+        &self,
+        is_queue: bool,
+        req: SuggestExclusionInput,
+    ) -> Result<AiSuggestExclusionsResult, AppError> {
+        let cfg = self.config.read().await.clone();
+        let list = if is_queue {
+            self.state.read().await.groups.clone()
+        } else {
+            self.batch24h.read().await.groups.clone()
+        };
+        let (alerts, tenant, title) = resolve_alerts_for_exclusion(
+            &list,
+            req.group_id.as_deref(),
+            &req.group_ids,
+            &req.alert_ids,
+        )?;
+
+        self.ollama
+            .ai_suggest_exclusions(&cfg.ollama, &alerts, &tenant, &title, |raw| {
+                resolve_tenant(raw, &cfg.wazuh.tenant_mapping, &cfg.known_tenants)
+            })
+            .await
+    }
+
+    pub async fn list_exclusion_rules(&self, tenant: Option<&str>, q: Option<&str>) -> Value {
+        let cfg = self.config.read().await;
+        let t_filter = tenant.unwrap_or("").trim().to_ascii_lowercase();
+        let q_filter = q.unwrap_or("").trim().to_ascii_lowercase();
+        let rules: Vec<ExclusionRule> = cfg
+            .exclusion_rules
+            .iter()
+            .filter(|r| {
+                if !t_filter.is_empty() && r.tenant.to_ascii_lowercase() != t_filter {
+                    return false;
+                }
+                if !q_filter.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        r.id, r.tenant, r.target, r.pattern, r.user_agent, r.note
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&q_filter) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        json!({
+            "ok": true,
+            "total": rules.len(),
+            "rules": rules,
+        })
+    }
+
+    pub async fn add_exclusion_rule(&self, raw: Value) -> Result<(bool, Value), AppError> {
+        let cfg_snap = self.config.read().await.clone();
+        let mut san = if raw.get("rawAlert").is_some()
+            || raw
+                .get("alerts")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            let list: Vec<Value> = if let Some(arr) = raw.get("alerts").and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                arr.iter()
+                    .map(|item| {
+                        item.get("raw_wazuh_alert")
+                            .cloned()
+                            .unwrap_or_else(|| item.clone())
+                    })
+                    .collect()
+            } else if let Some(ra) = raw.get("rawAlert") {
+                vec![
+                    ra.get("raw_wazuh_alert")
+                        .cloned()
+                        .unwrap_or_else(|| ra.clone()),
+                ]
+            } else {
+                Vec::new()
+            };
+            let first_raw = list.first().cloned().unwrap_or_else(|| json!({}));
+            let explicit_t = raw
+                .get("tenant")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved_t = explicit_t.map(ToOwned::to_owned).unwrap_or_else(|| {
+                resolve_tenant(
+                    &first_raw,
+                    &cfg_snap.wazuh.tenant_mapping,
+                    &cfg_snap.known_tenants,
+                )
+            });
+            let fallback_title = raw
+                .get("fallbackTitle")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            derive_exclusion_rule_from_alerts(&list, fallback_title, &resolved_t).ok_or_else(
+                || {
+                    AppError::bad_request(
+                        "Tidak dapat mendeteksi pola exclusion otomatis dari alert tersebut.",
+                    )
+                },
+            )?
+        } else {
+            sanitize_exclusion_rule_value(&raw, 0).ok_or_else(|| {
+                AppError::bad_request("Pattern exclusion wajib diisi dan valid.")
+            })?
+        };
+
+        san.created_at = Some(now_iso());
+        let key = exclusion_dedup_key(&san);
+        let (already_existed, rule, all_rules) = {
+            let mut cfg = self.config.write().await;
+            if let Some(existing) = cfg
+                .exclusion_rules
+                .iter_mut()
+                .find(|r| exclusion_dedup_key(r) == key)
+            {
+                existing.enabled = san.enabled;
+                if !san.note.is_empty() {
+                    existing.note = san.note.clone();
+                }
+                let out = existing.clone();
+                cfg.updated_at = Some(now_iso());
+                self.save_config(&cfg).await;
+                (true, out, cfg.exclusion_rules.clone())
+            } else {
+                cfg.exclusion_rules.insert(0, san.clone());
+                cfg.updated_at = Some(now_iso());
+                self.save_config(&cfg).await;
+                (false, san, cfg.exclusion_rules.clone())
+            }
+        };
+
+        self.emit_state_event().await;
+        Ok((
+            already_existed,
+            json!({
+                "ok": true,
+                "rule": rule,
+                "alreadyExisted": already_existed,
+                "total": all_rules.len(),
+                "rules": all_rules,
+            }),
+        ))
+    }
+
+    pub async fn update_exclusion_rule(&self, id: &str, patch: Value) -> Result<Value, AppError> {
+        let Some(obj) = patch.as_object() else {
+            return Err(AppError::bad_request(
+                "Body update exclusion harus JSON object.",
+            ));
+        };
+        let target_id = id.trim();
+        let (updated, all_rules) = {
+            let mut cfg = self.config.write().await;
+            let idx = cfg
+                .exclusion_rules
+                .iter()
+                .position(|r| r.id == target_id)
+                .ok_or_else(|| AppError::not_found("Aturan exclude tidak ditemukan."))?;
+
+            let cur_source = cfg.exclusion_rules[idx].source.clone();
+            let cur_created = cfg.exclusion_rules[idx].created_at.clone();
+            let mut cur_val = serde_json::to_value(&cfg.exclusion_rules[idx])
+                .map_err(|e| AppError::with_status(500, e.to_string()))?;
+            if let Some(cur_obj) = cur_val.as_object_mut() {
+                for (k, v) in obj {
+                    cur_obj.insert(k.clone(), v.clone());
+                }
+                cur_obj.insert("id".into(), Value::String(target_id.to_owned()));
+                cur_obj.insert("source".into(), Value::String(cur_source));
+            }
+            let mut san = sanitize_exclusion_rule_value(&cur_val, idx).ok_or_else(|| {
+                AppError::bad_request("Pola exclusion rule tidak boleh kosong.")
+            })?;
+            san.created_at = cur_created;
+            cfg.exclusion_rules[idx] = san.clone();
+            cfg.updated_at = Some(now_iso());
+            self.save_config(&cfg).await;
+            (san, cfg.exclusion_rules.clone())
+        };
+        self.emit_state_event().await;
+        Ok(json!({
+            "ok": true,
+            "rule": updated,
+            "total": all_rules.len(),
+            "rules": all_rules,
+        }))
+    }
+
+    pub async fn delete_exclusion_rule(&self, id: &str) -> Result<Value, AppError> {
+        let target_id = id.trim();
+        let (removed, has_same_pattern_remaining, all_rules) = {
+            let mut cfg = self.config.write().await;
+            let Some(pos) = cfg.exclusion_rules.iter().position(|r| r.id == target_id) else {
+                return Err(AppError::not_found("Aturan exclude tidak ditemukan."));
+            };
+            let removed = cfg.exclusion_rules.remove(pos);
+            let same_pattern = cfg
+                .exclusion_rules
+                .iter()
+                .any(|r| r.pattern == removed.pattern);
+            cfg.updated_at = Some(now_iso());
+            self.save_config(&cfg).await;
+            (removed, same_pattern, cfg.exclusion_rules.clone())
+        };
+
+        {
+            let mut st = self.state.write().await;
+            let to_prune: HashSet<String> = st
+                .excluded_alert_map
+                .iter()
+                .filter_map(|(aid, entry)| {
+                    let match_by_id = !entry.rule_id.is_empty() && entry.rule_id == target_id;
+                    let match_legacy = entry.rule_id.is_empty()
+                        && entry.rule_label == removed.pattern
+                        && !has_same_pattern_remaining;
+                    if match_by_id || match_legacy {
+                        Some(aid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !to_prune.is_empty() {
+                st.excluded_alert_map.retain(|aid, _| !to_prune.contains(aid));
+                st.processed_alert_ids.retain(|aid| !to_prune.contains(aid));
+                self.save_state(&st).await;
+            }
+        }
+
+        self.emit_state_event().await;
+        Ok(json!({
+            "ok": true,
+            "deletedId": target_id,
+            "total": all_rules.len(),
+            "rules": all_rules,
+        }))
+    }
+
+    pub async fn promote_to_case(
+        &self,
+        is_queue: bool,
+        req: PromoteRequest,
+        actor: Option<String>,
+    ) -> Result<Value, AppError> {
+        let cfg = self.config.read().await.clone();
+        let source_groups = if is_queue {
+            self.state.read().await.groups.clone()
+        } else {
+            self.batch24h.read().await.groups.clone()
+        };
+
+        let collected = collect_alerts_for_promote(&req, &source_groups, &cfg)?;
+        let alerts = collected.alerts;
+        let tenant = collected.tenant;
+        let incident_title = collected.incident_title;
+        let verdict = collected.verdict;
+        let selected_group_ids = collected.selected_group_ids;
+
+        let workspace = req
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("soc")
+            .to_owned();
+        let created_by = actor.or_else(|| req.created_by.clone());
+
+        let (stored_handoff, history_entry) = build_handoff_and_history(HandoffBuildInput {
+            alerts: &alerts,
+            tenant: &tenant,
+            workspace: &workspace,
+            incident_title: &incident_title,
+            verdict: &verdict,
+            created_by,
+            iris_case_id: req.iris_case_id.clone(),
+            iris_ticket_number: req.iris_ticket_number.clone(),
+        });
+
+        let token = stored_handoff.payload.token.clone();
+        let chunks = stored_handoff.payload.chunks.clone();
+        let chunk_count = chunks.len();
+
+        {
+            let mut hmap = self.handoffs.write().await;
+            hmap.insert(token.clone(), stored_handoff);
+            prune_handoffs(&mut hmap);
+        }
+
+        {
+            let mut hist = self.case_history.write().await;
+            hist.insert(0, history_entry.clone());
+            if hist.len() > MAX_CASE_HISTORY {
+                hist.truncate(MAX_CASE_HISTORY);
+            }
+            self.save_history(&hist).await;
+        }
+
+        let promoted_ids: Vec<String> = alerts.iter().map(|a| a.alert_id.clone()).collect();
+        let should_reset_wm = req.reset_watermark.unwrap_or(false);
+
+        if is_queue {
+            let wm_ts = {
+                let mut st = self.state.write().await;
+                let mut seen_case: HashSet<String> =
+                    st.case_created_alert_ids.iter().cloned().collect();
+                let mut seen_proc: HashSet<String> =
+                    st.processed_alert_ids.iter().cloned().collect();
+                for aid in &promoted_ids {
+                    if seen_case.insert(aid.clone()) {
+                        st.case_created_alert_ids.push(aid.clone());
+                    }
+                    if seen_proc.insert(aid.clone()) {
+                        st.processed_alert_ids.push(aid.clone());
+                    }
+                }
+
+                if should_reset_wm {
+                    let rest_ids: Vec<String> = st
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.alerts.iter().map(|a| a.alert_id.clone()))
+                        .collect();
+                    for aid in rest_ids {
+                        if seen_proc.insert(aid.clone()) {
+                            st.processed_alert_ids.push(aid);
+                        }
+                    }
+                    st.groups.clear();
+                    st.watermark_timestamp = Some(now_iso());
+                } else if !selected_group_ids.is_empty() {
+                    let promoted_set: HashSet<String> = promoted_ids.iter().cloned().collect();
+                    let gids: Vec<String> = selected_group_ids.into_iter().collect();
+                    let mut next = Vec::with_capacity(st.groups.len());
+                    for mut grp in st.groups.drain(..) {
+                        if gids.contains(&grp.group_id) {
+                            grp.alerts.retain(|a| !promoted_set.contains(&a.alert_id));
+                            if !grp.alerts.is_empty() {
+                                crate::services::triage::grouping::recompute_group_metadata(
+                                    &mut grp,
+                                );
+                                next.push(grp);
+                            }
+                        } else {
+                            next.push(grp);
+                        }
+                    }
+                    st.groups = next;
+                }
+
+                trim_seen_ids(&mut st.case_created_alert_ids, MAX_SEEN_IDS);
+                trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
+                self.save_state(&st).await;
+                st.watermark_timestamp.clone()
+            };
+
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "handoffToken": token,
+                "tenant": tenant,
+                "incidentTitle": incident_title,
+                "chunkCount": chunk_count,
+                "chunks": chunks,
+                "watermarkTimestamp": wm_ts,
+                "historyEntry": history_entry,
+                "snapshot": snap,
+            }))
+        } else {
+            let wm_ts = {
+                let mut st = self.state.write().await;
+                let mut seen_case: HashSet<String> =
+                    st.case_created_alert_ids.iter().cloned().collect();
+                for aid in &promoted_ids {
+                    if seen_case.insert(aid.clone()) {
+                        st.case_created_alert_ids.push(aid.clone());
+                    }
+                }
+                trim_seen_ids(&mut st.case_created_alert_ids, MAX_SEEN_IDS);
+                self.save_state(&st).await;
+                st.watermark_timestamp.clone()
+            };
+
+            if !selected_group_ids.is_empty() {
+                let mut b = self.batch24h.write().await;
+                let promoted_set: HashSet<String> = promoted_ids.iter().cloned().collect();
+                let gids: Vec<String> = selected_group_ids.into_iter().collect();
+                let mut next = Vec::with_capacity(b.groups.len());
+                for mut grp in b.groups.drain(..) {
+                    if gids.contains(&grp.group_id) {
+                        grp.alerts.retain(|a| !promoted_set.contains(&a.alert_id));
+                        if !grp.alerts.is_empty() {
+                            crate::services::triage::grouping::recompute_group_metadata(&mut grp);
+                            next.push(grp);
+                        }
+                    } else {
+                        next.push(grp);
+                    }
+                }
+                b.groups = next;
+                self.save_batch24h(&b).await;
+            }
+
+            self.emit_batch24h_event().await;
+            self.emit_state_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "handoffToken": token,
+                "tenant": tenant,
+                "incidentTitle": incident_title,
+                "chunkCount": chunk_count,
+                "chunks": chunks,
+                "watermarkTimestamp": wm_ts,
+                "historyEntry": history_entry,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn get_handoff(&self, token: &str) -> Result<HandoffPayload, AppError> {
+        let key = token.trim();
+        let mut map = self.handoffs.write().await;
+        prune_handoffs(&mut map);
+        map.get(key).map(|s| s.payload.clone()).ok_or_else(|| {
+            AppError::not_found("Handoff token tidak ditemukan atau sudah kedaluwarsa")
+        })
+    }
+
+    pub async fn list_case_history(&self, query: HistoryQuery) -> HistoryListResponse {
+        let hist = self.case_history.read().await;
+        let t_filter = query.tenant.trim().to_ascii_lowercase();
+        let q_filter = query.q.trim().to_ascii_lowercase();
+        let limit = if query.limit == 0 {
+            200
+        } else {
+            query.limit.clamp(1, 500)
+        };
+
+        let filtered: Vec<CaseHistoryEntry> = hist
+            .iter()
+            .filter(|h| {
+                if !t_filter.is_empty() && h.tenant.to_ascii_lowercase() != t_filter {
+                    return false;
+                }
+                if !q_filter.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {} {} {}",
+                        h.history_id,
+                        h.tenant,
+                        h.incident_title,
+                        h.iris_case_id.as_deref().unwrap_or(""),
+                        h.iris_ticket_number.as_deref().unwrap_or(""),
+                        h.agents.join(" "),
+                        h.source_ips.join(" "),
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&q_filter) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+
+        HistoryListResponse {
+            ok: true,
+            total: filtered.len(),
+            items: filtered,
+        }
+    }
+
+    pub async fn fetch_history_wazuh_details(
+        &self,
+        history_id: &str,
+    ) -> Result<FetchByIdsResult, AppError> {
+        let hid = history_id.trim();
+        let entry = self
+            .case_history
+            .read()
+            .await
+            .iter()
+            .find(|h| h.history_id == hid)
+            .cloned()
+            .ok_or_else(|| AppError::not_found("Riwayat case tidak ditemukan."))?;
+
+        let wazuh_cfg = self.config.read().await.wazuh.clone();
+        fetch_wazuh_by_ids(&wazuh_cfg, &entry.wazuh_alert_ids).await
+    }
+
+    pub fn normalize_tenant(raw: &str) -> String {
+        normalize_tenant_scope(raw)
+    }
+}

@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-providence}
+      POSTGRES_USER: ${PGUSER:-providence}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-providence_dev_change_me}
+    volumes:
+      - providence_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-providence} -d ${PGDATABASE:-providence}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  providence:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8788}:8788"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8788
+      DATA_DIR: /app/data
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${PGDATABASE:-providence}
+      PGUSER: ${PGUSER:-providence}
+      PGPASSWORD: ${PGPASSWORD:-providence_dev_change_me}
+    volumes:
+      - providence_data:/app/data
+
+volumes:
+  providence_pgdata:
+  providence_data:

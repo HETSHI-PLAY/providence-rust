@@ -1,0 +1,388 @@
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::services::exclusions::{extract_alert_timestamp, json_str};
+use crate::services::ollama_client::{OllamaClient, severity_label};
+use crate::services::triage::grouping::{make_group_id, recompute_group_metadata};
+use crate::services::triage::models::{
+    AiTriageItem, AlertWrapper, CandidateBucket, OllamaConfig, PollWindow, TriageBuckets,
+    TriageGroup, VALID_VERDICTS, format_ms_iso, parse_iso_ms,
+};
+
+pub fn poll_range_ms(range: &str) -> Option<i64> {
+    match range.trim().to_ascii_lowercase().as_str() {
+        "15m" => Some(15 * 60_000),
+        "1h" => Some(60 * 60_000),
+        "6h" => Some(6 * 60 * 60_000),
+        "12h" => Some(12 * 60 * 60_000),
+        "24h" => Some(24 * 60 * 60_000),
+        "3d" => Some(3 * 24 * 60 * 60_000),
+        "7d" => Some(7 * 24 * 60 * 60_000),
+        _ => None,
+    }
+}
+
+pub fn severity_bounds(preset: &str, min_level: i64, max_level: i64) -> (i64, i64) {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "critical" => (15, 15),
+        "high_critical" => (12, 15),
+        "medium_critical" => (7, 15),
+        "low_critical" => (0, 15),
+        _ => {
+            let lo = min_level.clamp(0, 15);
+            let hi = max_level.clamp(lo, 15);
+            (lo, hi)
+        }
+    }
+}
+
+pub fn normalize_group_key(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let clean: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/' || c == ':' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(120)
+        .collect();
+    let trimmed_dash = clean.trim_matches('-');
+    if trimmed_dash.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed_dash.to_owned()
+    }
+}
+
+pub fn build_group_from_candidate(
+    cand: &CandidateBucket,
+    ai: Option<&AiTriageItem>,
+    ai_enabled: bool,
+    err_reason: Option<&str>,
+) -> TriageGroup {
+    let path_part = if cand.normalized_path.is_empty() {
+        "none"
+    } else {
+        cand.normalized_path.as_str()
+    };
+    let default_key = normalize_group_key(&format!("{}-{}-{}", cand.tenant, cand.rule_id, path_part), "triage-group");
+    let default_title = if cand.normalized_path.is_empty() {
+        cand.rule_desc.clone()
+    } else {
+        format!("{} ({})", cand.rule_desc, cand.normalized_path)
+    };
+
+    let (verdict, unanalyzed, group_key, incident_title, ai_reasoning) = if let Some(item) = ai
+        && ai_enabled
+    {
+        let raw_verdict = item
+            .verdict
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let chosen_verdict = if VALID_VERDICTS.contains(&raw_verdict.as_str()) {
+            raw_verdict
+        } else {
+            "NEEDS_REVIEW".to_owned()
+        };
+        let key = normalize_group_key(item.group_key.as_deref().unwrap_or(""), &default_key);
+        let title = item
+            .incident_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(180).collect())
+            .unwrap_or_else(|| default_title.clone());
+        let reasoning = item
+            .ai_reasoning
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Dianalisis oleh AI.".to_owned());
+        (chosen_verdict, false, key, title, reasoning)
+    } else {
+        let reason = if !ai_enabled {
+            "Analisis AI sedang OFF (AI OFF) — antrean menunggu analisis AI atau review manual."
+                .to_owned()
+        } else if let Some(err) = err_reason {
+            let short_err: String = err.trim().chars().take(180).collect();
+            format!("Unanalyzed (Ollama fallback: {short_err})")
+        } else {
+            "Unanalyzed (Ollama fallback: Respons AI tidak valid / tidak lengkap)".to_owned()
+        };
+        (
+            "NEEDS_REVIEW".to_owned(),
+            true,
+            default_key,
+            default_title,
+            reason,
+        )
+    };
+
+    let mut group = TriageGroup {
+        group_id: make_group_id(),
+        verdict,
+        unanalyzed,
+        group_key,
+        incident_title,
+        tenant_mapped: cand.tenant.clone(),
+        max_rule_level: cand.max_rule_level,
+        severity_label: severity_label(cand.max_rule_level).to_owned(),
+        agents: Vec::new(),
+        agent_name: String::new(),
+        source_ips: Vec::new(),
+        rule_ids: Vec::new(),
+        alert_count: cand.alerts.len(),
+        ai_reasoning,
+        first_seen: None,
+        last_seen: None,
+        alerts: cand.alerts.clone(),
+    };
+    recompute_group_metadata(&mut group);
+    group
+}
+
+#[derive(Debug, Clone)]
+pub struct AiChunkProgress {
+    pub active_tenant: String,
+    pub processed_chunks: usize,
+    pub total_chunks: usize,
+    pub analyzed_count: usize,
+    pub phase_message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiBatchRunOutput {
+    pub groups: Vec<TriageGroup>,
+    pub analyzed_count: usize,
+    pub chunk_errors: HashMap<String, String>,
+    pub total_chunks: usize,
+}
+
+pub async fn run_ai_on_tenant_buckets<F, Fut>(
+    ollama: &OllamaClient,
+    ollama_cfg: &OllamaConfig,
+    ai_enabled: bool,
+    by_tenant_buckets: &TriageBuckets,
+    existing_groups: &[TriageGroup],
+    mut on_progress: F,
+) -> AiBatchRunOutput
+where
+    F: FnMut(AiChunkProgress) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let batch_size = ollama_cfg.micro_batch_size.clamp(1, 20);
+
+    // Prepare sorted tenant list and per-tenant sorted candidate slices so chunks are deterministic.
+    let mut tenant_work: Vec<(String, Vec<CandidateBucket>, usize)> = Vec::new();
+    let mut total_chunks = 0usize;
+
+    for (tenant, bucket_map) in by_tenant_buckets {
+        if bucket_map.is_empty() {
+            continue;
+        }
+        let mut cands: Vec<CandidateBucket> = bucket_map.values().cloned().collect();
+        cands.sort_by(|a, b| a.candidate_id.cmp(&b.candidate_id));
+        let chunks = if ai_enabled {
+            cands.len().div_ceil(batch_size)
+        } else {
+            0
+        };
+        total_chunks += chunks;
+        tenant_work.push((tenant.clone(), cands, chunks));
+    }
+
+    let mut existing_keys_by_tenant: HashMap<String, Vec<String>> = HashMap::new();
+    for g in existing_groups {
+        let entry = existing_keys_by_tenant
+            .entry(g.tenant_mapped.clone())
+            .or_default();
+        if !g.group_key.is_empty() && !entry.contains(&g.group_key) {
+            entry.push(g.group_key.clone());
+        }
+    }
+
+    let mut out_groups = Vec::new();
+    let mut chunk_errors = HashMap::new();
+    let mut processed_chunks = 0usize;
+    let mut analyzed_count = 0usize;
+
+    if !ai_enabled {
+        for (_tenant, cands, _) in tenant_work {
+            for cand in &cands {
+                out_groups.push(build_group_from_candidate(cand, None, false, None));
+            }
+        }
+        return AiBatchRunOutput {
+            groups: out_groups,
+            analyzed_count: 0,
+            chunk_errors,
+            total_chunks: 0,
+        };
+    }
+
+    for (tenant, cands, _) in tenant_work {
+        let mut existing_keys = existing_keys_by_tenant
+            .get(&tenant)
+            .cloned()
+            .unwrap_or_default();
+
+        for chunk in cands.chunks(batch_size) {
+            on_progress(AiChunkProgress {
+                active_tenant: tenant.clone(),
+                processed_chunks,
+                total_chunks,
+                analyzed_count,
+                phase_message: format!(
+                    "Menganalisis tenant {} (batch {}/{})...",
+                    tenant,
+                    processed_chunks + 1,
+                    total_chunks.max(1)
+                ),
+            })
+            .await;
+
+            let ai_map = ollama
+                .run_micro_batch(
+                    ollama_cfg,
+                    &tenant,
+                    chunk,
+                    &existing_keys,
+                    &mut chunk_errors,
+                    0,
+                )
+                .await;
+
+            for cand in chunk {
+                let ai_item = ai_map.get(&cand.candidate_id);
+                let err_reason = chunk_errors.get(&cand.candidate_id).map(String::as_str);
+                let grp = build_group_from_candidate(cand, ai_item, true, err_reason);
+                if !grp.unanalyzed {
+                    analyzed_count += grp.alert_count;
+                    if !existing_keys.contains(&grp.group_key) {
+                        existing_keys.push(grp.group_key.clone());
+                    }
+                }
+                out_groups.push(grp);
+            }
+
+            processed_chunks += 1;
+            on_progress(AiChunkProgress {
+                active_tenant: tenant.clone(),
+                processed_chunks,
+                total_chunks,
+                analyzed_count,
+                phase_message: format!(
+                    "Selesai batch {}/{} untuk tenant {}.",
+                    processed_chunks,
+                    total_chunks.max(1),
+                    tenant
+                ),
+            })
+            .await;
+        }
+    }
+
+    AiBatchRunOutput {
+        groups: out_groups,
+        analyzed_count,
+        chunk_errors,
+        total_chunks,
+    }
+}
+
+pub fn resolve_poll_window(
+    watermark: Option<&str>,
+    now_ms_val: i64,
+    poll_interval_min: u64,
+) -> (PollWindow, bool) {
+    let until_iso = Some(format_ms_iso(now_ms_val));
+    if let Some(wm) = watermark
+        && let Some(wm_ms) = parse_iso_ms(wm)
+    {
+        let clamped = wm_ms.min(now_ms_val);
+        return (
+            PollWindow {
+                since_iso: Some(format_ms_iso(clamped)),
+                until_iso,
+            },
+            false,
+        );
+    }
+    let lookback_ms = (poll_interval_min.max(1) as i64) * 60_000;
+    (
+        PollWindow {
+            since_iso: Some(format_ms_iso(now_ms_val - lookback_ms)),
+            until_iso,
+        },
+        true,
+    )
+}
+
+pub fn extract_newest_timestamp(hits: &[AlertWrapper]) -> Option<String> {
+    let mut best: Option<(i64, String)> = None;
+    for h in hits {
+        if let Some(ts) = extract_alert_timestamp(&h.raw_wazuh_alert) {
+            let ms = parse_iso_ms(&ts).unwrap_or(0);
+            if best.as_ref().is_none_or(|(bms, _)| ms > *bms) {
+                best = Some((ms, ts));
+            }
+        }
+    }
+    best.map(|(_, ts)| ts)
+}
+
+pub fn collect_seen_ids(
+    processed_alert_ids: &[String],
+    dismissed_alert_ids: &[String],
+    case_created_alert_ids: &[String],
+    groups: &[TriageGroup],
+) -> HashSet<String> {
+    let mut set = HashSet::with_capacity(
+        processed_alert_ids.len() + dismissed_alert_ids.len() + case_created_alert_ids.len() + 64,
+    );
+    for id in processed_alert_ids {
+        set.insert(id.clone());
+    }
+    for id in dismissed_alert_ids {
+        set.insert(id.clone());
+    }
+    for id in case_created_alert_ids {
+        set.insert(id.clone());
+    }
+    for g in groups {
+        for a in &g.alerts {
+            set.insert(a.alert_id.clone());
+        }
+    }
+    set
+}
+
+pub fn alert_sort_desc(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let a_ms = extract_alert_timestamp(a)
+        .as_deref()
+        .and_then(parse_iso_ms)
+        .unwrap_or(0);
+    let b_ms = extract_alert_timestamp(b)
+        .as_deref()
+        .and_then(parse_iso_ms)
+        .unwrap_or(0);
+    b_ms.cmp(&a_ms)
+}
+
+pub fn build_default_rule_desc(raw: &Value) -> String {
+    json_str(raw, &["rule", "description"])
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Security Alert")
+        .to_owned()
+}

@@ -1,0 +1,21 @@
+# Build output and caches
+/target
+/node_modules
+/.vite
+/public/build
+/public/hot
+/bootstrap/ssr
+
+# Local data and environment
+/data
+.env
+.env.*
+!.env.example
+/.cargo/config.local.toml
+
+# Repository metadata and local notes
+/.git
+/.github
+/.agents
+/docs
+*.md
