@@ -105,8 +105,17 @@
       pollTimer: null,
     },
     historyData: null,
+    statsData: null,
     settingsTab: 'wazuh',
+    exViewMode: 'canvas',
+    exSelectedRuleId: null,
+    drawerGroupId: null,
+    drawerIsBatch24h: false,
+    drawerAlertIdx: 0,
+    quickB24Range: '24h',
     sse: null,
+    sseReconnectTimer: null,
+    sseRetryMs: 2000,
   };
 
   const EXCLUSION_TARGET_OPTIONS = [
@@ -646,6 +655,206 @@
     if (badge && typeof count === 'number') badge.textContent = String(count);
   }
 
+  function syncExclusionViewToggle() {
+    const isCanvas = triageState.exViewMode !== 'table' && !triageState.exEditingId;
+    const canvasBtn = $('#btn-ex-view-canvas');
+    const tableBtn = $('#btn-ex-view-table');
+    if (canvasBtn) {
+      canvasBtn.classList.toggle('active', isCanvas);
+      canvasBtn.setAttribute('aria-pressed', String(isCanvas));
+    }
+    if (tableBtn) {
+      tableBtn.classList.toggle('active', !isCanvas);
+      tableBtn.setAttribute('aria-pressed', String(!isCanvas));
+    }
+    const canvasWrap = $('#ex-node-canvas-wrap');
+    const tableWrap = $('#ex-table-wrap');
+    if (canvasWrap) canvasWrap.hidden = !isCanvas;
+    if (tableWrap) tableWrap.hidden = isCanvas;
+  }
+
+  function findRuleHitCount(rule) {
+    const top = triageState.statsData?.topExcludedRules;
+    if (!Array.isArray(top) || !top.length) return null;
+    const pat = String(rule?.pattern || '').toLowerCase();
+    const hit = top.find((r) => {
+      if (r.ruleId && rule.id && r.ruleId === rule.id) return true;
+      const lbl = String(r.ruleLabel || '').toLowerCase();
+      return pat && lbl.includes(pat);
+    });
+    return hit ? Number(hit.count || 0) : null;
+  }
+
+  function renderExclusionNodeCanvas(filtered) {
+    const wrap = $('#ex-node-canvas-wrap');
+    const rail = $('#ex-canvas-rail');
+    const stage = $('#ex-canvas-stage');
+    if (!wrap || !rail || !stage) return;
+
+    const isCanvas = triageState.exViewMode !== 'table' && !triageState.exEditingId;
+    if (!filtered.length) {
+      wrap.hidden = true;
+      rail.innerHTML = '';
+      stage.innerHTML = '';
+      return;
+    }
+    wrap.hidden = !isCanvas;
+
+    if (!filtered.some((r) => r.id === triageState.exSelectedRuleId)) {
+      triageState.exSelectedRuleId = filtered[0].id;
+    }
+    const activeRule = filtered.find((r) => r.id === triageState.exSelectedRuleId) || filtered[0];
+
+    rail.innerHTML = '';
+    for (const r of filtered) {
+      const lockCount = (Array.isArray(r.ruleIds) && r.ruleIds.length ? 1 : 0)
+        + (Array.isArray(r.httpStatuses) && r.httpStatuses.length ? 1 : 0)
+        + (Array.isArray(r.srcIps) && r.srcIps.length ? 1 : 0)
+        + (r.userAgent ? 1 : 0)
+        + (r.referer ? 1 : 0);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ex-canvas-rule-btn' + (r.id === activeRule.id ? ' active' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(r.id === activeRule.id));
+      btn.innerHTML = `
+        <div class="ex-canvas-rule-top">
+          <span class="tenant-nav-label">
+            <span class="sse-dot ${r.enabled !== false ? 'is-live' : ''}"></span>
+            <span>${B.esc(r.tenant || 'Global')}</span>
+          </span>
+          <span class="mono ex-canvas-rule-target">${B.esc(r.target || 'path')}${lockCount ? ` +${lockCount}` : ''}</span>
+        </div>
+        <div class="ex-canvas-rule-pattern">${B.esc(r.pattern || '—')}</div>
+      `;
+      btn.addEventListener('click', () => {
+        triageState.exSelectedRuleId = r.id;
+        renderExclusionNodeCanvas(filtered);
+      });
+      rail.appendChild(btn);
+    }
+
+    const condCards = [
+      {
+        attr: activeRule.target || 'path',
+        op: activeRule.mode || 'wildcard',
+        val: activeRule.pattern || '—',
+        primary: true,
+      },
+    ];
+    if (Array.isArray(activeRule.ruleIds) && activeRule.ruleIds.length) {
+      condCards.push({ attr: 'rule_id', op: 'in', val: activeRule.ruleIds.join(', ') });
+    }
+    if (Array.isArray(activeRule.httpStatuses) && activeRule.httpStatuses.length) {
+      condCards.push({ attr: 'http_status', op: 'in', val: activeRule.httpStatuses.join(', ') });
+    }
+    if (Array.isArray(activeRule.srcIps) && activeRule.srcIps.length) {
+      condCards.push({ attr: 'src_ip', op: 'match', val: activeRule.srcIps.join(', ') });
+    }
+    if (activeRule.userAgent) {
+      condCards.push({ attr: 'user_agent', op: 'contains', val: activeRule.userAgent });
+    }
+    if (activeRule.referer) {
+      condCards.push({ attr: 'referer', op: 'contains', val: activeRule.referer });
+    }
+
+    const sourceBadge = activeRule.source === 'auto_ignore'
+      ? '<span class="chip verdict-review">Auto-Exclude</span>'
+      : activeRule.source === 'ai_suggest'
+        ? '<span class="chip ai-indigo">AI Suggest</span>'
+        : activeRule.source === 'default'
+          ? '<span class="chip">Default</span>'
+          : '<span class="chip mode-reporting">Manual</span>';
+    const hitCount = findRuleHitCount(activeRule);
+
+    stage.innerHTML = `
+      <div class="ex-parent-node ${activeRule.enabled === false ? 'is-disabled' : ''}">
+        <div class="ex-parent-head">
+          <div class="triage-card-badges">
+            <span class="chip mode-reporting">${B.esc(activeRule.tenant || 'Global')}</span>
+            ${sourceBadge}
+            ${hitCount !== null ? `<span class="chip">${hitCount} terblokir</span>` : ''}
+          </div>
+          <label class="check" title="Aktifkan atau nonaktifkan aturan ini">
+            <input type="checkbox" class="act-canvas-toggle" ${activeRule.enabled !== false ? 'checked' : ''} />
+            <span>${activeRule.enabled !== false ? 'Aktif' : 'Off'}</span>
+          </label>
+        </div>
+        <div class="ex-cond-val">${B.esc(activeRule.pattern || '—')}</div>
+        <div class="field-hint">${B.esc(activeRule.note || 'Tidak ada catatan analis untuk aturan ini.')}</div>
+        <div class="triage-card-actions">
+          <button type="button" class="btn ghost btn-xs act-canvas-edit">Edit Rule &amp; AND-Lock</button>
+          <button type="button" class="btn danger btn-xs act-canvas-del">Hapus</button>
+        </div>
+      </div>
+
+      <div class="ex-connector-wrap" aria-hidden="true">
+        <svg class="ex-connector-svg" viewBox="0 0 400 54" preserveAspectRatio="none">
+          <path class="ex-connector-path-main" d="M200,0 C200,24 200,24 200,27" />
+          <path class="ex-connector-path-branch" d="M200,27 C200,40 70,32 70,54" />
+          <path class="ex-connector-path-branch" d="M200,27 C200,40 200,40 200,54" />
+          <path class="ex-connector-path-branch" d="M200,27 C200,40 330,32 330,54" />
+        </svg>
+        <span class="ex-and-pill">AND</span>
+      </div>
+
+      <div class="ex-conditions-grid">
+        ${condCards.map((c) => `
+          <div class="ex-cond-card ${c.primary ? 'is-primary' : ''}">
+            <div class="ex-cond-head">
+              <span class="ex-cond-attr">${B.esc(c.attr)}</span>
+              <span class="ex-cond-op">${B.esc(c.op)}</span>
+            </div>
+            <div class="ex-cond-val">${B.esc(c.val)}</div>
+          </div>
+        `).join('')}
+        <button type="button" class="ex-cond-card is-add act-canvas-add-lock">
+          <span>+ Edit / Tambah Kondisi AND</span>
+        </button>
+      </div>
+    `;
+
+    $('.act-canvas-toggle', stage)?.addEventListener('change', async (e) => {
+      try {
+        const res = await B.apiFetch('/api/triage/exclusions/' + encodeURIComponent(activeRule.id), {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: Boolean(e.target.checked) }),
+        });
+        if (res.rules) {
+          triageState.exclusions = res.rules;
+          if (triageState.config) triageState.config.exclusionRules = res.rules;
+        }
+        renderExclusionsPage();
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        B.toast({ type: 'error', title: 'Gagal mengubah status rule', body: err.message });
+      }
+    });
+
+    const openEditInTable = () => {
+      triageState.exEditingId = activeRule.id;
+      triageState.exViewMode = 'table';
+      renderExclusionsPage();
+    };
+    $('.act-canvas-edit', stage)?.addEventListener('click', openEditInTable);
+    $('.act-canvas-add-lock', stage)?.addEventListener('click', openEditInTable);
+
+    wireDoubleConfirm($('.act-canvas-del', stage), 'Konfirmasi Hapus', async () => {
+      try {
+        const res = await B.apiFetch('/api/triage/exclusions/' + encodeURIComponent(activeRule.id), { method: 'DELETE' });
+        if (res.rules) {
+          triageState.exclusions = res.rules;
+          if (triageState.config) triageState.config.exclusionRules = res.rules;
+        }
+        triageState.exSelectedRuleId = null;
+        renderExclusionsPage();
+        B.toast({ type: 'info', title: 'Rule exclude dihapus' });
+      } catch (err) {
+        B.toast({ type: 'error', title: 'Gagal menghapus rule', body: err.message });
+      }
+    });
+  }
+
   function renderExclusionsPage() {
     const tbody = $('#exclusions-page-tbody');
     const emptyEl = $('#exclusions-page-empty');
@@ -694,12 +903,16 @@
       return true;
     });
 
+    syncExclusionViewToggle();
     tbody.innerHTML = '';
     if (!filtered.length) {
+      if ($('#ex-node-canvas-wrap')) $('#ex-node-canvas-wrap').hidden = true;
+      if ($('#ex-table-wrap')) $('#ex-table-wrap').hidden = true;
       emptyEl.hidden = false;
       return;
     }
     emptyEl.hidden = true;
+    renderExclusionNodeCanvas(filtered);
 
     for (const rule of filtered) {
       const tr = document.createElement('tr');
@@ -958,7 +1171,12 @@
   async function fetchTriageStats(silent = false) {
     try {
       const res = await B.apiFetch('/api/triage/stats');
-      if (res?.ok) renderTriageStats(res);
+      if (res?.ok) {
+        triageState.statsData = res;
+        renderTriageStats(res);
+        renderDashboardTelemetry();
+        if (!$('#view-triage-exclusions')?.hidden) renderExclusionsPage();
+      }
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat statistik triage', body: err.message });
     }
@@ -1041,6 +1259,7 @@
     if ($('#trg-system-prompt')) $('#trg-system-prompt').value = o.systemPrompt || '';
 
     triageState.exclusions = Array.isArray(cfg.exclusionRules) ? cfg.exclusionRules : [];
+    renderSidebarTenants();
     renderExclusionsPage();
     updateWorkerButtonsUi();
   }
@@ -1326,19 +1545,24 @@
     const modelEl = $('#trg-tel-model');
 
     if (phaseEl) {
+      const fCnt = Number(running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
+      const eCnt = Number(running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
+      const aCnt = Number(running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
+      const dur = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '';
       if (running || manualWaiting) {
-        const batchSuffix = ws.totalChunks > 0 ? ` (batch ${ws.processedChunks || 0}/${ws.totalChunks})` : '';
+        const batchSuffix = ws.totalChunks > 0 ? ` (${ws.processedChunks || 0}/${ws.totalChunks})` : '';
         phaseEl.textContent = `${ws.phaseMessage || 'Memproses…'}${batchSuffix}`;
+        phaseEl.title = phaseEl.textContent;
       } else if (ws.lastError) {
         phaseEl.textContent = `Error: ${ws.lastError}`;
-      } else if (ws.phaseMessage) {
-        const dur = ws.lastDurationMs > 0 ? ` (${(ws.lastDurationMs / 1000).toFixed(1)}s)` : '';
-        phaseEl.textContent = `${ws.phaseMessage}${dur}`;
-      } else if (ws.lastSuccessAt) {
-        const dur = ws.lastDurationMs > 0 ? ` (${(ws.lastDurationMs / 1000).toFixed(1)}s)` : '';
-        phaseEl.textContent = `Terakhir ${B.fmtWib(ws.lastSuccessAt)}${dur}`;
+        phaseEl.title = ws.lastError;
+      } else if (ws.lastSuccessAt || ws.phaseMessage) {
+        const durTag = dur ? ` (${dur})` : '';
+        phaseEl.textContent = `Selesai${durTag} • ${fCnt} ditarik, ${eCnt} excluded, ${aCnt} AI`;
+        phaseEl.title = ws.phaseMessage || (ws.lastSuccessAt ? `Terakhir ${B.fmtWib(ws.lastSuccessAt)}${durTag}` : '');
       } else {
-        phaseEl.textContent = enabled ? 'Menunggu jadwal polling…' : 'Siap';
+        phaseEl.textContent = enabled ? 'Menunggu jadwal…' : 'Siap';
+        phaseEl.title = phaseEl.textContent;
       }
     }
 
@@ -1400,17 +1624,16 @@
     const wazuhConfigured = ws.wazuhConfigured ?? Boolean(String(triageState.config?.wazuh?.url || '').trim());
     const pausedAt = triageState.snapshot?.workerPausedAt || ws.workerPausedAt || ws.lastSuccessAt || triageState.snapshot?.watermarkTimestamp || null;
     const pausedText = pausedAt ? ` sejak ${B.fmtWib(pausedAt)}` : '';
-    const blindspotMsg = `Alert tetap tersimpan di Wazuh Indexer, tetapi belum ditarik ke antrean triage otomatis${pausedText}. Aktifkan & Tarik Gap untuk mengejar alert yang terlewat secara kronologis.`;
+    const isPollingOff = wazuhConfigured && !enabled;
 
-    const trgBlindspot = $('#trg-blindspot-banner');
-    if (trgBlindspot) {
-      trgBlindspot.hidden = !wazuhConfigured || enabled;
-      if ($('#trg-blindspot-desc')) $('#trg-blindspot-desc').textContent = blindspotMsg;
-    }
     const liveBlindspot = $('#live-blindspot-banner');
     if (liveBlindspot) {
-      liveBlindspot.hidden = !wazuhConfigured || enabled;
-      if ($('#live-blindspot-desc')) $('#live-blindspot-desc').textContent = blindspotMsg;
+      liveBlindspot.hidden = !isPollingOff;
+      const liveDesc = $('#live-blindspot-desc');
+      if (liveDesc) {
+        liveDesc.textContent = `Polling OFF${pausedText} — alert baru belum ditarik otomatis.`;
+        liveDesc.title = `Alert tetap tersimpan di Wazuh Indexer${pausedText}. Gunakan Tarik Gap untuk mengejar alert terlewat.`;
+      }
     }
 
     const unanalyzedCount = Number(
@@ -1418,29 +1641,57 @@
       (triageState.snapshot?.groups || []).filter((g) => g.unanalyzed).length ??
       0,
     );
+    const topCatchBtn = $('#btn-top-catchup');
+    if (topCatchBtn) {
+      topCatchBtn.hidden = !isPollingOff;
+      topCatchBtn.disabled = running;
+    }
+    const topReBtn = $('#btn-top-reanalyze');
+    if (topReBtn) {
+      topReBtn.hidden = unanalyzedCount === 0;
+      topReBtn.disabled = running;
+      topReBtn.textContent = unanalyzedCount > 0 ? `Analisis AI (${unanalyzedCount})` : 'Analisis AI';
+    }
+    renderDashboardTelemetry();
+
     const trgReasons = Array.isArray(triageState.snapshot?.unanalyzedReasons) ? triageState.snapshot.unanalyzedReasons : [];
-    const trgReasonText = trgReasons.length
-      ? ` Penyebab terakhir: ${trgReasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}.`
+    const trgReasonTooltip = trgReasons.length
+      ? `Penyebab: ${trgReasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}`
       : '';
-    const trgAiBanner = $('#trg-ai-notice-banner');
-    if (trgAiBanner) {
-      trgAiBanner.hidden = aiEnabled && unanalyzedCount === 0;
-      if ($('#trg-ai-notice-title')) {
-        $('#trg-ai-notice-title').textContent = !aiEnabled
-          ? 'Analisis AI Ollama Sedang OFF'
-          : `${unanalyzedCount} Grup Menunggu Analisis AI`;
+    const hasAiNotice = !aiEnabled || unanalyzedCount > 0;
+    const unifiedBanner = $('#trg-unified-banner');
+    if (unifiedBanner) {
+      unifiedBanner.hidden = !isPollingOff && !hasAiNotice;
+      const textEl = $('#trg-unified-banner-text');
+      if (textEl) {
+        let line = '';
+        if (isPollingOff && hasAiNotice) {
+          const aiPart = unanalyzedCount > 0 ? `${unanalyzedCount} grup menunggu analisis AI` : 'Analisis AI OFF';
+          line = `Polling OFF${pausedText} • ${aiPart}.`;
+        } else if (isPollingOff) {
+          line = `Polling OFF${pausedText} (potensi blind spot).`;
+        } else if (unanalyzedCount > 0) {
+          line = `${unanalyzedCount} grup menunggu analisis AI (${!aiEnabled ? 'AI OFF' : 'AI sempat OFF'}).`;
+        } else if (!aiEnabled) {
+          line = 'Analisis AI OFF — alert baru masuk ke Perlu Ditinjau.';
+        }
+        textEl.textContent = line;
+        textEl.title = trgReasonTooltip ? `${line} ${trgReasonTooltip}` : line;
       }
-      if ($('#trg-ai-notice-desc')) {
-        $('#trg-ai-notice-desc').textContent = !aiEnabled
-          ? `Alert tidak hilang — alert baru otomatis masuk ke tab Perlu Ditinjau tanpa skor AI.${unanalyzedCount > 0 ? ` (${unanalyzedCount} grup belum dianalisis AI).` : ''}`
-          : `Ada ${unanalyzedCount} grup di tab Perlu Ditinjau yang gagal/belum selesai dianalisis AI.${trgReasonText}`;
+      const catchBtn = $('#btn-trg-resume-catchup');
+      if (catchBtn) {
+        catchBtn.hidden = !isPollingOff;
+        catchBtn.disabled = running;
       }
       const reBtn = $('#btn-trg-reanalyze-ai');
       if (reBtn) {
         reBtn.hidden = unanalyzedCount === 0;
-        reBtn.textContent = aiEnabled
-          ? `Analisis Ulang dengan AI (${unanalyzedCount})`
-          : `Aktifkan AI & Analisis Ulang (${unanalyzedCount})`;
+        reBtn.disabled = running;
+        reBtn.textContent = `Analisis AI (${unanalyzedCount})`;
+      }
+      const gotoRevBtn = $('#btn-trg-goto-review');
+      if (gotoRevBtn) {
+        gotoRevBtn.hidden = isPollingOff || unanalyzedCount > 0 || aiEnabled;
       }
     }
 
@@ -1450,28 +1701,24 @@
       0,
     );
     const b24Reasons = Array.isArray(triageState.batch24h?.snapshot?.unanalyzedReasons) ? triageState.batch24h.snapshot.unanalyzedReasons : [];
-    const b24ReasonText = b24Reasons.length
-      ? ` Penyebab: ${b24Reasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}.`
+    const b24ReasonTooltip = b24Reasons.length
+      ? `Penyebab: ${b24Reasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}`
       : '';
     const b24AiBanner = $('#b24-ai-notice-banner');
     if (b24AiBanner) {
       b24AiBanner.hidden = aiEnabled && b24Unanalyzed === 0;
-      if ($('#b24-ai-notice-title')) {
-        $('#b24-ai-notice-title').textContent = !aiEnabled
-          ? 'Analisis AI Ollama Sedang OFF'
-          : `${b24Unanalyzed} Grup 24 Jam Menunggu Analisis AI`;
-      }
-      if ($('#b24-ai-notice-desc')) {
-        $('#b24-ai-notice-desc').textContent = !aiEnabled
-          ? `Hasil Tarik 24 Jam tetap disimpan di tab Perlu Ditinjau tanpa panggilan Ollama.${b24Unanalyzed > 0 ? ` (${b24Unanalyzed} grup belum dianalisis AI).` : ''}`
-          : `Ada ${b24Unanalyzed} grup 24 jam di tab Perlu Ditinjau yang belum selesai dianalisis AI.${b24ReasonText}`;
+      const b24Desc = $('#b24-ai-notice-desc');
+      if (b24Desc) {
+        const msg = b24Unanalyzed > 0
+          ? `${b24Unanalyzed} grup 24 jam menunggu analisis AI (${!aiEnabled ? 'AI OFF' : 'AI sempat OFF'}).`
+          : 'Analisis AI OFF — hasil 24 jam masuk ke Perlu Ditinjau.';
+        b24Desc.textContent = msg;
+        b24Desc.title = b24ReasonTooltip ? `${msg} ${b24ReasonTooltip}` : msg;
       }
       const b24ReBtn = $('#btn-b24-reanalyze-ai');
       if (b24ReBtn) {
         b24ReBtn.hidden = b24Unanalyzed === 0;
-        b24ReBtn.textContent = aiEnabled
-          ? `Analisis Ulang AI (${b24Unanalyzed})`
-          : `Aktifkan AI & Analisis Ulang (${b24Unanalyzed})`;
+        b24ReBtn.textContent = `Analisis AI (${b24Unanalyzed})`;
       }
     }
   }
@@ -2094,6 +2341,362 @@
     });
   }
 
+  function renderSidebarTenants() {
+    const wrap = $('#sidebar-tenant-list');
+    if (!wrap) return;
+    const groups = triageState.snapshot?.groups || [];
+    const counts = new Map();
+    for (const g of groups) {
+      const slug = String(g.tenant_mapped || '').trim();
+      if (!slug) continue;
+      counts.set(slug, (counts.get(slug) || 0) + 1);
+    }
+    const known = getKnownTenantOptions();
+    const allTenants = [...new Set([...known, ...counts.keys()])].sort();
+    const activeTf = String(triageState.tenantFilter || '').toLowerCase();
+
+    const makeBtn = (slug, label, cnt) => {
+      const isActive = slug === '' ? activeTf === '' : activeTf === slug.toLowerCase();
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tenant-nav-item' + (isActive ? ' active' : '');
+      btn.setAttribute('role', 'listitem');
+      btn.innerHTML = `
+        <span class="tenant-nav-label">
+          <span class="tenant-dot" aria-hidden="true"></span>
+          <span>${B.esc(label)}</span>
+        </span>
+        <span class="tenant-nav-count">${cnt}</span>
+      `;
+      btn.addEventListener('click', () => {
+        triageState.tenantFilter = slug;
+        if ($('#trg-filter-tenant')) $('#trg-filter-tenant').value = slug;
+        if ($('#view-triage')?.hidden) B.switchView('triage');
+        else renderTriageView();
+      });
+      return btn;
+    };
+
+    wrap.innerHTML = '';
+    wrap.appendChild(makeBtn('', 'Semua Tenant', groups.length));
+    for (const t of allTenants) {
+      wrap.appendChild(makeBtn(t, t, counts.get(t) || 0));
+    }
+  }
+
+  function renderDashboardTelemetry() {
+    const snap = triageState.snapshot;
+    const groups = snap?.groups || [];
+    const c = snap?.counts || {};
+    const ws = snap?.workerStatus || {};
+
+    let tpAlerts = 0;
+    let revAlerts = 0;
+    let fpAlerts = 0;
+    for (const g of groups) {
+      const cnt = Number(g.alert_count || g.alerts?.length || 0);
+      if (g.verdict === 'TRUE_POSITIVE') tpAlerts += cnt;
+      else if (g.verdict === 'FALSE_POSITIVE') fpAlerts += cnt;
+      else revAlerts += cnt;
+    }
+
+    const tpGroups = Number(c.TRUE_POSITIVE || 0);
+    const revGroups = Number(c.NEEDS_REVIEW || 0);
+    const fpGroups = Number(c.FALSE_POSITIVE || 0);
+    const exAlerts = Number(triageState.statsData?.summary?.excludedAlerts ?? ws.lastExcludedCount ?? 0);
+    const activeExRules = Number(
+      triageState.statsData?.summary?.activeExclusionRules
+      ?? (triageState.exclusions || []).filter((r) => r.enabled !== false).length
+      ?? 0,
+    );
+
+    if ($('#kpi-tp-val')) $('#kpi-tp-val').textContent = String(tpGroups);
+    if ($('#kpi-tp-sub')) $('#kpi-tp-sub').textContent = `${tpAlerts} alert`;
+    if ($('#kpi-review-val')) $('#kpi-review-val').textContent = String(revGroups);
+    if ($('#kpi-review-sub')) $('#kpi-review-sub').textContent = `${revAlerts} alert`;
+    if ($('#kpi-fp-val')) $('#kpi-fp-val').textContent = String(fpGroups);
+    if ($('#kpi-fp-sub')) $('#kpi-fp-sub').textContent = `${fpAlerts} alert`;
+    if ($('#kpi-excluded-val')) $('#kpi-excluded-val').textContent = String(exAlerts);
+    if ($('#kpi-excluded-sub')) $('#kpi-excluded-sub').textContent = `${activeExRules} aturan aktif`;
+
+    document.querySelectorAll('#trg-kpi-strip [data-kpi-verdict]').forEach((el) => {
+      el.classList.toggle('is-active', el.dataset.kpiVerdict === triageState.verdictFilter);
+    });
+
+    // Donut Chart (TP vs Needs Review vs FP)
+    const donutSvg = $('#trg-donut-svg');
+    const donutTotal = $('#trg-donut-total');
+    const donutLegend = $('#trg-donut-legend');
+    const totalGroups = tpGroups + revGroups + fpGroups;
+    if (donutTotal) donutTotal.textContent = String(totalGroups);
+    if (donutSvg && donutLegend) {
+      const r = 44;
+      const circ = 2 * Math.PI * r;
+      const segments = [
+        { key: 'TRUE_POSITIVE', label: 'True Positive', count: tpGroups, segCls: 'donut-seg-tp', swatchCls: 'is-tp' },
+        { key: 'NEEDS_REVIEW', label: 'Needs Review', count: revGroups, segCls: 'donut-seg-review', swatchCls: 'is-review' },
+        { key: 'FALSE_POSITIVE', label: 'False Positive', count: fpGroups, segCls: 'donut-seg-fp', swatchCls: 'is-fp' },
+      ];
+      let offset = 0;
+      const circles = [`<circle class="donut-track-circle" cx="60" cy="60" r="${r}" fill="none" stroke-width="11" />`];
+      if (totalGroups > 0) {
+        for (const seg of segments) {
+          if (seg.count <= 0) continue;
+          const dash = (seg.count / totalGroups) * circ;
+          circles.push(
+            `<circle class="${seg.segCls}" cx="60" cy="60" r="${r}" fill="none" stroke-width="11" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="butt" />`,
+          );
+          offset += dash;
+        }
+      }
+      donutSvg.innerHTML = circles.join('');
+      donutLegend.innerHTML = segments.map((seg) => {
+        const pct = totalGroups > 0 ? Math.round((seg.count / totalGroups) * 100) : 0;
+        return `
+          <div class="donut-legend-row">
+            <span class="donut-legend-name"><span class="donut-swatch ${seg.swatchCls}"></span>${seg.label}</span>
+            <span class="donut-legend-val">${seg.count} (${pct}%)</span>
+          </div>
+        `;
+      }).join('');
+    }
+
+    // Ollama Micro-Batch Health
+    const fullModel = String(ws.aiModel || triageState.config?.ollama?.model || '').trim();
+    if ($('#ohl-model')) {
+      const tail = fullModel.includes('/') ? fullModel.split('/').pop() : (fullModel || '—');
+      $('#ohl-model').textContent = tail.length > 22 ? `${tail.slice(0, 19)}…` : tail;
+      $('#ohl-model').title = fullModel || 'Belum diatur';
+    }
+    const aiEnabled = (snap?.aiEnabled ?? triageState.config?.aiEnabled) !== false;
+    if ($('#ohl-status')) {
+      $('#ohl-status').textContent = !aiEnabled
+        ? 'AI OFF'
+        : ws.aiActive
+          ? 'Analyzing…'
+          : ws.lastError
+            ? 'Error'
+            : (ws.ollamaConfigured ? 'Ready' : 'Unconfigured');
+    }
+    if ($('#ohl-latency')) {
+      $('#ohl-latency').textContent = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '—';
+    }
+    const fetched = Number(ws.running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
+    const excluded = Number(ws.running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
+    const analyzed = Number(ws.running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
+    const maxVal = Math.max(1, fetched, excluded, analyzed);
+    if ($('#ohl-bars')) {
+      const rows = [
+        { label: 'Fetched', val: fetched, cls: 'is-fetched' },
+        { label: 'Excluded', val: excluded, cls: 'is-excluded' },
+        { label: 'AI Analyzed', val: analyzed, cls: 'is-analyzed' },
+      ];
+      $('#ohl-bars').innerHTML = rows.map((row) => `
+        <div class="ollama-bar-row">
+          <span class="ollama-bar-label">${row.label}</span>
+          <div class="ollama-bar-track"><div class="ollama-bar-fill ${row.cls}" style="width:${Math.round((row.val / maxVal) * 100)}%"></div></div>
+          <span class="ollama-bar-val">${row.val}</span>
+        </div>
+      `).join('');
+    }
+    if ($('#ohl-batch-meta')) {
+      const doneChunks = Number(ws.processedChunks || 0);
+      const totalChunks = Number(ws.totalChunks || 0);
+      const tenantSuffix = ws.activeTenant ? ` · ${ws.activeTenant}` : '';
+      $('#ohl-batch-meta').textContent = `Batch aktif: ${doneChunks}/${totalChunks}${tenantSuffix}`;
+    }
+
+    renderQuickBatch24hWidget();
+  }
+
+  function renderQuickBatch24hWidget() {
+    const job = triageState.batch24h?.snapshot?.job || {};
+    const phase = job.phase || 'idle';
+    const running = Boolean(job.running);
+    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+
+    const pill = $('#qb24-status-pill');
+    if (pill) {
+      if (running) {
+        pill.textContent = `${pct}%`;
+        pill.className = 'sync-pill ai-active';
+      } else if (phase === 'done') {
+        pill.textContent = 'Selesai';
+        pill.className = 'sync-pill';
+      } else if (phase === 'error') {
+        pill.textContent = 'Gagal';
+        pill.className = 'sync-pill error';
+      } else if (phase === 'cancelled') {
+        pill.textContent = 'Batal';
+        pill.className = 'sync-pill offline';
+      } else {
+        pill.textContent = 'Siap';
+        pill.className = 'sync-pill idle';
+      }
+    }
+
+    const track = $('#qb24-progress-track');
+    const fill = $('#qb24-progress-fill');
+    if (track) track.setAttribute('aria-valuenow', String(pct));
+    if (fill) {
+      fill.style.transform = `scaleX(${pct / 100})`;
+      fill.className = 'triage-progress-fill' + (
+        phase === 'done'
+          ? ' is-done'
+          : phase === 'error'
+            ? ' is-error'
+            : phase === 'cancelled'
+              ? ' is-cancelled'
+              : ''
+      );
+    }
+
+    if ($('#qb24-meta')) {
+      if (running || phase !== 'idle') {
+        $('#qb24-meta').textContent = `Ditarik: ${job.fetchedCount || 0} · Excluded: ${job.excludedCount || 0} · Batch ${job.processedChunks || 0}/${job.totalChunks || 0}`;
+      } else {
+        const cnt = (triageState.batch24h?.snapshot?.groups || []).length;
+        $('#qb24-meta').textContent = cnt > 0 ? `${cnt} grup tersimpan di tab 24 Jam` : 'Siap menarik histori terisolasi';
+      }
+    }
+
+    if ($('#btn-qb24-run')) $('#btn-qb24-run').disabled = running;
+    if ($('#btn-qb24-cancel')) $('#btn-qb24-cancel').hidden = !running;
+    document.querySelectorAll('.qb24-preset-btn[data-qb24-range]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.qb24Range === triageState.quickB24Range);
+    });
+  }
+
+  /* ---------------- Slide-Over Log Drawer ---------------- */
+
+  function highlightLogHtml(text, extraTokens = []) {
+    const rawStr = String(text ?? '—');
+    const fixedTerms = [
+      'UNION SELECT', 'SELECT ', 'DROP TABLE', 'TRUE_POSITIVE', 'NEEDS_REVIEW',
+      '/.env', '/.git', '/phpmyadmin', 'sqlmap', 'nikto', 'nmap',
+      '401', '403', '404', '500', '419',
+    ];
+    const cleanTokens = [...new Set([...extraTokens, ...fixedTerms])]
+      .map((t) => String(t || '').trim())
+      .filter((t) => t.length >= 2 && t !== '—');
+    if (!cleanTokens.length) return B.esc(rawStr);
+
+    cleanTokens.sort((a, b) => b.length - a.length);
+    const escapedTokens = cleanTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const re = new RegExp(`(${escapedTokens.join('|')})`, 'gi');
+    let out = '';
+    let lastIdx = 0;
+    for (const m of rawStr.matchAll(re)) {
+      const idx = m.index ?? 0;
+      if (idx > lastIdx) out += B.esc(rawStr.slice(lastIdx, idx));
+      out += `<mark class="log-hl">${B.esc(m[0])}</mark>`;
+      lastIdx = idx + m[0].length;
+    }
+    if (lastIdx < rawStr.length) out += B.esc(rawStr.slice(lastIdx));
+    return out;
+  }
+
+  function closeTriageDrawer() {
+    triageState.drawerGroupId = null;
+    const drawer = $('#triage-drawer');
+    const backdrop = $('#triage-drawer-backdrop');
+    if (drawer) drawer.hidden = true;
+    if (backdrop) backdrop.hidden = true;
+  }
+
+  function openTriageDrawer(groupId, isBatch24h = false) {
+    triageState.drawerGroupId = groupId;
+    triageState.drawerIsBatch24h = Boolean(isBatch24h);
+    triageState.drawerAlertIdx = 0;
+    renderTriageDrawer();
+    const drawer = $('#triage-drawer');
+    const backdrop = $('#triage-drawer-backdrop');
+    if (backdrop) backdrop.hidden = false;
+    if (drawer) drawer.hidden = false;
+    $('#btn-close-drawer')?.focus();
+  }
+
+  function syncDrawerIfOpen() {
+    if (!triageState.drawerGroupId || $('#triage-drawer')?.hidden) return;
+    renderTriageDrawer();
+  }
+
+  function renderTriageDrawer() {
+    const gid = triageState.drawerGroupId;
+    if (!gid) return;
+    const groups = triageState.drawerIsBatch24h
+      ? (triageState.batch24h.snapshot?.groups || [])
+      : (triageState.snapshot?.groups || []);
+    const grp = groups.find((g) => g.group_id === gid);
+    if (!grp) {
+      closeTriageDrawer();
+      return;
+    }
+
+    const vMeta = VERDICT_META[grp.verdict] || VERDICT_META.NEEDS_REVIEW;
+    const sevCls = 'sev-' + String(grp.severity_label || 'MEDIUM').toUpperCase();
+    if ($('#drawer-title')) $('#drawer-title').textContent = grp.incident_title || 'Security Incident';
+    if ($('#drawer-badges')) {
+      $('#drawer-badges').innerHTML = [
+        `<span class="chip ${vMeta.cls}">${B.esc(vMeta.label)}</span>`,
+        `<span class="chip ${sevCls}">${B.esc(grp.severity_label || 'Medium')} (Lv ${B.esc(grp.max_rule_level ?? '?')})</span>`,
+        `<span class="chip mode-reporting">${B.esc(grp.tenant_mapped || 'unassigned')}</span>`,
+        grp.unanalyzed ? '<span class="chip verdict-unanalyzed">Unanalyzed</span>' : '',
+      ].join('');
+    }
+
+    const agents = (grp.agents || []).map((a) => a.name).filter(Boolean).join(', ') || '—';
+    const srcIps = (grp.source_ips || []).join(', ') || '—';
+    const ruleIds = (grp.rule_ids || []).join(', ') || '—';
+    if ($('#drawer-kv')) {
+      $('#drawer-kv').innerHTML = `
+        <div class="drawer-kv-box"><span>Tenant &amp; Agent</span><strong>${B.esc(grp.tenant_mapped || '—')} · ${B.esc(agents)}</strong></div>
+        <div class="drawer-kv-box"><span>Source IP</span><strong class="mono">${B.esc(srcIps)}</strong></div>
+        <div class="drawer-kv-box"><span>Rule IDs</span><strong class="mono">${B.esc(ruleIds)}</strong></div>
+        <div class="drawer-kv-box"><span>Rentang Waktu</span><strong class="mono">${B.esc(B.fmtWib(grp.first_seen))} – ${B.esc(B.fmtWib(grp.last_seen))}</strong></div>
+      `;
+    }
+    if ($('#drawer-reasoning')) {
+      $('#drawer-reasoning').textContent = grp.ai_reasoning || 'Belum ada alasan keputusan AI Ollama.';
+    }
+
+    const alerts = Array.isArray(grp.alerts) ? grp.alerts : [];
+    const safeIdx = Math.min(Math.max(0, triageState.drawerAlertIdx), Math.max(0, alerts.length - 1));
+    triageState.drawerAlertIdx = safeIdx;
+
+    const tabsEl = $('#drawer-alert-tabs');
+    if (tabsEl) {
+      tabsEl.innerHTML = '';
+      alerts.slice(0, 12).forEach((al, idx) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'drawer-alert-pill' + (idx === safeIdx ? ' active' : '');
+        pill.textContent = `#${idx + 1} · ${al.alert_id ? String(al.alert_id).slice(-6) : 'alert'}`;
+        pill.addEventListener('click', () => {
+          triageState.drawerAlertIdx = idx;
+          renderTriageDrawer();
+        });
+        tabsEl.appendChild(pill);
+      });
+    }
+
+    const curAlert = alerts[safeIdx];
+    const raw = curAlert?.raw_wazuh_alert || {};
+    const srcIp = raw.data?.srcip || raw.data?.src_ip || (grp.source_ips || [])[0] || '';
+    const reqPath = raw.data?.url || raw.data?.uri || raw.data?.http?.url || '';
+    const httpStatus = String(raw.data?.http_status || raw.data?.status || raw.data?.http?.status_code || '');
+    const ruleId = String(raw.rule?.id || (grp.rule_ids || [])[0] || '');
+    if ($('#drawer-log-meta')) {
+      $('#drawer-log-meta').textContent = curAlert
+        ? `alert_id: ${curAlert.alert_id || '—'} · rule: ${ruleId || '—'} · status: ${httpStatus || '—'} · path: ${reqPath || '—'}`
+        : 'Tidak ada payload alert';
+    }
+    if ($('#drawer-log-block')) {
+      const logContent = raw.full_log || JSON.stringify(raw, null, 2) || '—';
+      $('#drawer-log-block').innerHTML = highlightLogHtml(logContent, [srcIp, reqPath, httpStatus, ruleId]);
+    }
+  }
+
   function renderGroupCardsInto(ctx) {
     const {
       visible,
@@ -2122,7 +2725,7 @@
       const agentList = (g.agents || []).map((a) => a.name).filter(Boolean);
 
       const card = document.createElement('article');
-      card.className = 'triage-card ' + vMeta.cls;
+      card.className = 'triage-card ' + vMeta.cls + (isSelected ? ' is-selected' : '');
       card.innerHTML = `
         <div class="triage-card-head">
           <div class="triage-card-badges">
@@ -2151,12 +2754,22 @@
         <div class="approval-summary-box">${B.esc(g.ai_reasoning || '—')}</div>
 
         <div class="triage-card-actions">
-          <button type="button" class="btn accent btn-sm act-trg-promote">Buat Case</button>
+          <button type="button" class="btn primary btn-sm act-trg-promote">Buat Case</button>
+          <button type="button" class="btn ghost btn-sm act-trg-drawer">Quick Log</button>
           <button type="button" class="btn ghost btn-sm act-trg-inspect">Lihat ${g.alerts?.length || 0} Alert</button>
-          <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude">Abaikan + Exclude</button>
+          <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude">Exclude</button>
           <button type="button" class="btn danger btn-sm act-trg-dismiss">Hapus</button>
         </div>
       `;
+
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('button, input, a, select, label')) return;
+        openTriageDrawer(g.group_id, isBatch24h);
+      });
+
+      $('.act-trg-drawer', card)?.addEventListener('click', () => {
+        openTriageDrawer(g.group_id, isBatch24h);
+      });
 
       $('.trg-group-check', card)?.addEventListener('change', (e) => {
         if (e.target.checked) bucket.selectedGroupIds.add(g.group_id);
@@ -2214,14 +2827,16 @@
   function renderTriageView(mergeOnly = false) {
     const snap = triageState.snapshot;
     updateSidebarBadges(snap);
+    renderSidebarTenants();
     updateWorkerButtonsUi();
+    syncDrawerIfOpen();
 
     const wmEl = $('#trg-watermark-info');
     if (wmEl) {
       const ws = snap?.workerStatus || {};
-      const wmText = snap?.watermarkTimestamp ? B.fmtWib(snap.watermarkTimestamp) : 'Awal (belum direset)';
-      const errText = ws.lastError ? ` · Error terakhir: ${ws.lastError}` : '';
-      wmEl.textContent = `Watermark antrean: ${wmText}${errText}`;
+      const wmText = snap?.watermarkTimestamp ? B.fmtWib(snap.watermarkTimestamp) : 'Awal';
+      wmEl.textContent = `Watermark: ${wmText}`;
+      wmEl.title = ws.lastError ? `Watermark: ${wmText} · Error terakhir: ${ws.lastError}` : `Watermark antrean: ${wmText}`;
     }
 
     document.querySelectorAll('.trg-verdict-btn[data-verdict]').forEach((btn) => {
@@ -2346,7 +2961,9 @@
     updateWorkerButtonsUi();
     updateVerdictCounts('b24', snap, '#tab-triage-24h-count');
     renderBatch24hProgress(snap?.job);
+    renderQuickBatch24hWidget();
     ensureBatch24hProgressTimer();
+    syncDrawerIfOpen();
 
     document.querySelectorAll('.b24-verdict-btn[data-verdict]').forEach((btn) => {
       const active = btn.dataset.verdict === bucket.verdictFilter;
@@ -2727,31 +3344,68 @@
 
   /* ---------------- SSE & Event Binding ---------------- */
 
+  function setSseStatus(status, label) {
+    const pill = $('#sse-status-pill');
+    const txt = $('#sse-status-text');
+    const sideDot = $('#sidebar-sse-dot');
+    if (pill) {
+      pill.classList.toggle('is-live', status === 'connected');
+      pill.classList.toggle('is-reconnecting', status === 'reconnecting');
+    }
+    if (txt) txt.textContent = label || 'SSE Offline';
+    if (sideDot) sideDot.classList.toggle('is-live', status === 'connected');
+  }
+
   function closeSse() {
+    if (triageState.sseReconnectTimer) {
+      clearTimeout(triageState.sseReconnectTimer);
+      triageState.sseReconnectTimer = null;
+    }
     if (triageState.sse) {
       try { triageState.sse.close(); } catch {}
       triageState.sse = null;
     }
+    setSseStatus('offline', 'SSE Offline');
   }
 
   function connectSse() {
     closeSse();
     if (typeof EventSource === 'undefined') return;
+    setSseStatus('reconnecting', 'SSE Connecting…');
     try {
       const es = new EventSource('/api/triage/stream', { withCredentials: true });
+      es.onopen = () => {
+        triageState.sseRetryMs = 2000;
+        setSseStatus('connected', 'SSE Connected');
+      };
+      es.onerror = () => {
+        setSseStatus('reconnecting', 'SSE Reconnecting…');
+        if (es.readyState === EventSource.CLOSED && !triageState.sseReconnectTimer) {
+          const delay = triageState.sseRetryMs;
+          triageState.sseRetryMs = Math.min(10000, Math.round(delay * 2.5));
+          triageState.sseReconnectTimer = setTimeout(() => {
+            triageState.sseReconnectTimer = null;
+            connectSse();
+          }, delay);
+        }
+      };
       es.addEventListener('state', (ev) => {
         try {
+          const prevY = window.scrollY;
           triageState.snapshot = JSON.parse(ev.data);
           renderTriageView();
           refreshInspectorIfOpen();
           if (!$('#view-triage-stats')?.hidden) fetchTriageStats(true);
+          requestAnimationFrame(() => window.scrollTo(0, prevY));
         } catch {}
       });
       es.addEventListener('batch24h', (ev) => {
         try {
+          const prevY = window.scrollY;
           triageState.batch24h.snapshot = JSON.parse(ev.data);
           renderBatch24hView();
           refreshInspectorIfOpen();
+          requestAnimationFrame(() => window.scrollTo(0, prevY));
         } catch {}
       });
       es.addEventListener('worker', (ev) => {
@@ -2774,7 +3428,9 @@
         } catch {}
       });
       triageState.sse = es;
-    } catch {}
+    } catch {
+      setSseStatus('offline', 'SSE Offline');
+    }
   }
 
   function bindEvents() {
@@ -2785,6 +3441,143 @@
     $('#tab-triage-exclusions')?.addEventListener('click', () => B.switchView('triage-exclusions'));
     $('#tab-triage-stats')?.addEventListener('click', () => B.switchView('triage-stats'));
     $('#btn-stats-refresh')?.addEventListener('click', () => fetchTriageStats(false));
+
+    // Topbar Priority Actions & KPI Strip
+    $('#btn-top-catchup')?.addEventListener('click', () => $('#btn-trg-resume-catchup')?.click());
+    $('#btn-top-reanalyze')?.addEventListener('click', () => $('#btn-trg-reanalyze-ai')?.click());
+
+    // Progressive Disclosure Queue Dropdowns (⋮ Opsi Antrean & ⋮ Opsi 24 Jam)
+    const wireQueueMenu = (btnSel, menuSel, wrapSel) => {
+      const btn = $(btnSel);
+      const menu = $(menuSel);
+      const wrap = $(wrapSel);
+      if (!btn || !menu || !wrap) return;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = menu.hidden;
+        menu.hidden = !willOpen;
+        btn.setAttribute('aria-expanded', String(willOpen));
+      });
+      document.addEventListener('click', (e) => {
+        if (!menu.hidden && !wrap.contains(e.target)) {
+          menu.hidden = true;
+          btn.setAttribute('aria-expanded', 'false');
+        }
+      });
+    };
+    wireQueueMenu('#btn-triage-queue-menu', '#triage-queue-menu', '#trg-queue-menu-wrap');
+    wireQueueMenu('#btn-b24-queue-menu', '#b24-queue-menu', '#b24-queue-menu-wrap');
+    document.querySelectorAll('#trg-kpi-strip [data-kpi-verdict]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        triageState.verdictFilter = btn.dataset.kpiVerdict || 'TRUE_POSITIVE';
+        renderTriageView();
+      });
+    });
+    $('#btn-kpi-excluded')?.addEventListener('click', () => B.switchView('triage-exclusions'));
+
+    // Quick 24h Batch Pull Widget
+    document.querySelectorAll('.qb24-preset-btn[data-qb24-range]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        triageState.quickB24Range = btn.dataset.qb24Range || '24h';
+        renderQuickBatch24hWidget();
+      });
+    });
+    $('#btn-qb24-run')?.addEventListener('click', async () => {
+      try {
+        const res = await B.apiFetch('/api/triage/batch24h/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            range: triageState.quickB24Range || '24h',
+            size: 500,
+            tenantFilter: triageState.tenantFilter || '',
+          }),
+        });
+        if (res.snapshot) {
+          triageState.batch24h.snapshot = res.snapshot;
+          renderBatch24hView();
+        }
+      } catch (err) {
+        B.toast({ type: 'error', title: 'Gagal memulai Batch Pull', body: err.message });
+      }
+    });
+    $('#btn-qb24-cancel')?.addEventListener('click', () => $('#btn-b24-cancel')?.click());
+    $('#btn-qb24-open')?.addEventListener('click', () => B.switchView('triage-24h'));
+
+    // Exclusion View Toggle (Node Canvas vs Table)
+    $('#btn-ex-view-canvas')?.addEventListener('click', () => {
+      triageState.exViewMode = 'canvas';
+      triageState.exEditingId = null;
+      renderExclusionsPage();
+    });
+    $('#btn-ex-view-table')?.addEventListener('click', () => {
+      triageState.exViewMode = 'table';
+      renderExclusionsPage();
+    });
+
+    // Slide-Over Log Drawer Controls
+    $('#btn-close-drawer')?.addEventListener('click', closeTriageDrawer);
+    $('#triage-drawer-backdrop')?.addEventListener('click', closeTriageDrawer);
+    $('#btn-drawer-promote')?.addEventListener('click', () => {
+      if (!triageState.drawerGroupId) return;
+      promoteFromTriage({
+        groupId: triageState.drawerGroupId,
+        workspace: B.getActiveWorkspace(),
+        resetWatermark: false,
+        isBatch24h: triageState.drawerIsBatch24h,
+      });
+    });
+    $('#btn-drawer-exclude')?.addEventListener('click', () => {
+      const gid = triageState.drawerGroupId;
+      if (!gid) return;
+      const groups = triageState.drawerIsBatch24h
+        ? (triageState.batch24h.snapshot?.groups || [])
+        : (triageState.snapshot?.groups || []);
+      const grp = groups.find((g) => g.group_id === gid);
+      if (!grp) return;
+      openExcludePreviewModal({
+        source: triageState.drawerIsBatch24h ? 'batch24h' : 'queue',
+        isBatch24h: triageState.drawerIsBatch24h,
+        tenant: grp.tenant_mapped || '',
+        groupIds: [grp.group_id],
+        title: grp.incident_title || 'Security Incident',
+        subtitle: `Pratinjau rule exclude untuk grup "${grp.incident_title || grp.group_id}" (${grp.alert_count || grp.alerts?.length || 0} alert).`,
+        toastTitle: 'Grup diabaikan',
+      });
+    });
+    $('#btn-drawer-inspect')?.addEventListener('click', () => {
+      if (!triageState.drawerGroupId) return;
+      const gid = triageState.drawerGroupId;
+      const isB24 = triageState.drawerIsBatch24h;
+      closeTriageDrawer();
+      openAlertInspector({
+        source: isB24 ? 'batch24h' : 'queue',
+        returnView: isB24 ? 'triage-24h' : 'triage',
+        groupId: gid,
+      });
+    });
+    wireDoubleConfirm($('#btn-drawer-dismiss'), 'Konfirmasi Hapus', async () => {
+      const gid = triageState.drawerGroupId;
+      if (!gid) return;
+      const isB24 = triageState.drawerIsBatch24h;
+      const apiPrefix = isB24 ? '/api/triage/batch24h' : '/api/triage';
+      try {
+        const res = await B.apiFetch(`${apiPrefix}/dismiss`, {
+          method: 'POST',
+          body: JSON.stringify({ groupIds: [gid] }),
+        });
+        if (isB24) {
+          triageState.batch24h.snapshot = res.snapshot;
+          renderBatch24hView();
+        } else {
+          triageState.snapshot = res.snapshot;
+          renderTriageView();
+        }
+        closeTriageDrawer();
+        B.toast({ type: 'info', title: 'Grup dihapus dari antrean' });
+      } catch (err) {
+        B.toast({ type: 'error', title: 'Gagal menghapus grup', body: err.message });
+      }
+    });
 
     $('#set-mode-wazuh')?.addEventListener('click', () => switchSettingsSubTab('wazuh'));
     $('#set-mode-ollama')?.addEventListener('click', () => switchSettingsSubTab('ollama'));
@@ -3595,6 +4388,7 @@
     fetchTriageQueue(true);
     fetchBatch24h(true);
     fetchTriageHistory(true);
+    fetchTriageStats(true);
     connectSse();
   });
 
@@ -3602,6 +4396,7 @@
     stopLiveRefresh();
     stopBatch24hProgressTimer();
     closeSse();
+    closeTriageDrawer();
     closeRawJsonModal();
     closeExcludePreviewModal();
   });

@@ -82,8 +82,21 @@
     lastFocusBeforeModal: null,
     lastFocusHandoff: null,
     handoffChunks: [],
+    handoffToken: '',
+    handoffEndpoint: '',
+    handoffTtlTimer: null,
+    activeHandoffChunkIdx: 0,
     dipteraUrl: String(CONFIG.dipteraUrl || '').trim().replace(/\/+$/, ''),
     defaultWorkspace: CONFIG.defaultWorkspace === 'soc' ? 'soc' : 'asoc',
+  };
+
+  const VIEW_SEARCH_MAP = {
+    triage: { sel: '#trg-search', placeholder: 'Cari insiden, IP, Rule ID…' },
+    'triage-24h': { sel: '#b24-search', placeholder: 'Cari di Tarik 24 Jam…' },
+    'live-feed': { sel: '#live-search', placeholder: 'Cari Rule ID, path, IP, full_log…' },
+    'triage-history': { sel: '#trghist-search', placeholder: 'Cari Alert ID, Case ID, Tenant…' },
+    'triage-exclusions': { sel: '#ex-search', placeholder: 'Cari pola exclude, tenant, keterangan…' },
+    'triage-inspector': { sel: '#insp-search', placeholder: 'Filter alert di grup ini…' },
   };
 
   const bridgeViewListeners = [];
@@ -183,11 +196,15 @@
       if (openFromSettingsBtn) openFromSettingsBtn.hidden = false;
       if (umTabUsers) umTabUsers.hidden = u.role !== 'admin';
       if (navUsersBtn) navUsersBtn.hidden = u.role !== 'admin';
+      if ($('#sidebar-session-label')) $('#sidebar-session-label').textContent = `providence_session · @${u.username}`;
     } else {
       if (userBar) userBar.hidden = true;
       if (openFromSettingsBtn) openFromSettingsBtn.hidden = true;
       if (umTabUsers) umTabUsers.hidden = true;
       if (navUsersBtn) navUsersBtn.hidden = true;
+      if ($('#sidebar-session-label')) {
+        $('#sidebar-session-label').textContent = state.authEnabled ? 'providence_session' : 'open_mode (no auth)';
+      }
     }
   }
 
@@ -247,6 +264,10 @@
   }
 
   async function handleLogout() {
+    if (state.handoffTtlTimer) {
+      clearInterval(state.handoffTtlTimer);
+      state.handoffTtlTimer = null;
+    }
     try {
       await apiFetch('/api/auth/logout', { method: 'POST', body: '{}' });
     } catch {}
@@ -562,21 +583,92 @@
 
     if (isMobileViewport()) setSidebarOpen(false);
     updateViewHeading();
+    const gs = $('#global-search');
+    const searchMeta = VIEW_SEARCH_MAP[state.view];
+    if (gs) {
+      if (searchMeta) {
+        gs.disabled = false;
+        gs.placeholder = searchMeta.placeholder;
+        gs.value = $(searchMeta.sel)?.value || '';
+      } else {
+        gs.disabled = true;
+        gs.value = '';
+        gs.placeholder = 'Pencarian global tidak tersedia di halaman ini';
+      }
+    }
     for (const fn of bridgeViewListeners) { try { fn(state.view); } catch {} }
   }
 
   /* ---------------- Diptera Handoff & Modal ---------------- */
 
-  function openHandoffModal({ tenant, chunks, incidentTitle, workspace, dipteraTargetUrl }) {
+  function stopHandoffTtlTimer() {
+    if (state.handoffTtlTimer) {
+      clearInterval(state.handoffTtlTimer);
+      state.handoffTtlTimer = null;
+    }
+  }
+
+  function renderHandoffPreviewChunk(idx) {
+    state.activeHandoffChunkIdx = idx;
+    const previewEl = $('#handoff-json-preview');
+    if (previewEl) {
+      const text = state.handoffChunks[idx] || '[]';
+      previewEl.textContent = text.length > 12000 ? text.slice(0, 12000) + '\n… (terpotong untuk pratinjau; tombol Salin mengambil JSON penuh)' : text;
+    }
+    const list = $('#handoff-chunks-list');
+    if (list) {
+      list.querySelectorAll('.handoff-chunk-card').forEach((btn, i) => {
+        btn.classList.toggle('is-active', i === idx);
+      });
+    }
+  }
+
+  function openHandoffModal({ tenant, chunks, incidentTitle, workspace, dipteraTargetUrl, handoffToken, handoffEndpoint }) {
     const modal = $('#handoff-modal');
     if (!modal) return;
+    stopHandoffTtlTimer();
     state.lastFocusHandoff = document.activeElement;
     const listChunks = Array.isArray(chunks) ? chunks : [];
     const totalAlerts = listChunks.reduce((sum, ch) => sum + (Array.isArray(ch) ? ch.length : 1), 0);
     state.handoffChunks = listChunks.map((ch) => (ch.length === 1 ? JSON.stringify(ch[0], null, 2) : JSON.stringify(ch, null, 2)));
+    state.handoffToken = String(handoffToken || '');
+    state.handoffEndpoint = String(handoffEndpoint || '');
+    state.activeHandoffChunkIdx = 0;
 
     if ($('#handoff-modal-meta')) {
       $('#handoff-modal-meta').textContent = `Tenant: ${tenant || '—'} · Workspace: ${String(workspace || state.defaultWorkspace).toUpperCase()} · ${totalAlerts} alert (${listChunks.length} batch form) · ${incidentTitle || 'Case Triage'}`;
+    }
+
+    const tokenBar = $('#handoff-token-bar');
+    const tokenSnippet = $('#handoff-token-snippet');
+    const ttlEl = $('#handoff-ttl-countdown');
+    if (tokenBar) {
+      if (state.handoffToken) {
+        tokenBar.hidden = false;
+        const tok = state.handoffToken;
+        if (tokenSnippet) {
+          tokenSnippet.textContent = tok.length > 18 ? `${tok.slice(0, 10)}…${tok.slice(-6)}` : tok;
+        }
+        let remainingSec = 900;
+        const syncTtl = () => {
+          if (!ttlEl) return;
+          if (remainingSec <= 0) {
+            ttlEl.textContent = 'Expired';
+            stopHandoffTtlTimer();
+            return;
+          }
+          const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+          const ss = String(remainingSec % 60).padStart(2, '0');
+          ttlEl.textContent = `TTL ${mm}:${ss}`;
+        };
+        syncTtl();
+        state.handoffTtlTimer = setInterval(() => {
+          remainingSec -= 1;
+          syncTtl();
+        }, 1000);
+      } else {
+        tokenBar.hidden = true;
+      }
     }
 
     const openBtn = $('#btn-handoff-open-diptera');
@@ -604,14 +696,18 @@
     const chunksList = $('#handoff-chunks-list');
     if (chunksWrap && chunksList) {
       chunksList.innerHTML = '';
-      if (state.handoffChunks.length > 1) {
+      if (state.handoffChunks.length >= 1) {
         chunksWrap.hidden = false;
         state.handoffChunks.forEach((jsonStr, idx) => {
+          const alertCnt = Array.isArray(listChunks[idx]) ? listChunks[idx].length : 1;
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'btn ghost btn-xs';
-          btn.textContent = `Salin Batch ${idx + 1}`;
-          btn.addEventListener('click', () => copyText(jsonStr, `Raw Alert JSON Batch ${idx + 1}`));
+          btn.className = 'handoff-chunk-card' + (idx === 0 ? ' is-active' : '');
+          btn.textContent = `Batch ${idx + 1} (${alertCnt} alert)`;
+          btn.addEventListener('click', () => {
+            renderHandoffPreviewChunk(idx);
+            copyText(jsonStr, `Raw Alert JSON Batch ${idx + 1}`);
+          });
           chunksList.appendChild(btn);
         });
       } else {
@@ -619,17 +715,14 @@
       }
     }
 
-    const previewEl = $('#handoff-json-preview');
-    if (previewEl) {
-      const firstText = state.handoffChunks[0] || '[]';
-      previewEl.textContent = firstText.length > 12000 ? firstText.slice(0, 12000) + '\n… (terpotong untuk pratinjau; tombol Salin mengambil JSON penuh)' : firstText;
-    }
+    renderHandoffPreviewChunk(0);
 
     modal.hidden = false;
     $('#btn-close-handoff-modal')?.focus();
   }
 
   function closeHandoffModal() {
+    stopHandoffTtlTimer();
     const modal = $('#handoff-modal');
     if (modal) modal.hidden = true;
     if (state.lastFocusHandoff && typeof state.lastFocusHandoff.focus === 'function') {
@@ -642,9 +735,9 @@
     const listChunks = Array.isArray(chunks) ? chunks : [];
     const targetWs = workspace === 'soc' ? 'soc' : (workspace === 'asoc' ? 'asoc' : state.defaultWorkspace);
     const pubBase = String(CONFIG.publicUrl || window.location.origin).trim().replace(/\/+$/, '');
+    const handoffEndpoint = handoffToken ? (pubBase + '/api/triage/handoff/' + encodeURIComponent(handoffToken)) : '';
     let dipteraTargetUrl = '';
-    if (state.dipteraUrl && handoffToken) {
-      const handoffEndpoint = pubBase + '/api/triage/handoff/' + encodeURIComponent(handoffToken);
+    if (state.dipteraUrl && handoffEndpoint) {
       dipteraTargetUrl = state.dipteraUrl + '/?providenceHandoff=' + encodeURIComponent(handoffEndpoint);
       try {
         window.open(dipteraTargetUrl, '_blank', 'noopener');
@@ -657,6 +750,8 @@
       incidentTitle,
       workspace: targetWs,
       dipteraTargetUrl,
+      handoffToken,
+      handoffEndpoint,
     });
 
     return {
@@ -752,6 +847,30 @@
         : JSON.stringify(state.handoffChunks.map((s) => safeJson(s) || s), null, 2);
       copyText(allText, 'Raw Alert JSON');
     });
+    $('#btn-handoff-copy-url')?.addEventListener('click', () => {
+      copyText(state.handoffEndpoint || '', 'URL Handoff Diptera');
+    });
+
+    const gsInput = $('#global-search');
+    if (gsInput) {
+      gsInput.addEventListener('input', () => {
+        const meta = VIEW_SEARCH_MAP[state.view];
+        const target = meta ? $(meta.sel) : null;
+        if (!target) return;
+        target.value = gsInput.value;
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    for (const [viewKey, meta] of Object.entries(VIEW_SEARCH_MAP)) {
+      const inp = $(meta.sel);
+      if (inp) {
+        inp.addEventListener('input', () => {
+          if (state.view === viewKey && gsInput && gsInput.value !== inp.value) {
+            gsInput.value = inp.value;
+          }
+        });
+      }
+    }
 
     document.addEventListener('keydown', (e) => {
       const authVisible = $('#auth-screen') && !$('#auth-screen').hidden;
@@ -759,9 +878,11 @@
       const exModalOpen = $('#exclude-preview-modal') && !$('#exclude-preview-modal').hidden;
       const handoffModalOpen = $('#handoff-modal') && !$('#handoff-modal').hidden;
       const userModalOpen = $('#user-modal') && !$('#user-modal').hidden;
+      const drawerOpen = $('#triage-drawer') && !$('#triage-drawer').hidden;
       const anyModalOpen = rawModalOpen || exModalOpen || handoffModalOpen || userModalOpen;
 
       if (e.key === 'Escape') {
+        const openQueueMenus = [...document.querySelectorAll('.queue-menu-popover')].filter((el) => !el.hidden);
         if (rawModalOpen) {
           e.preventDefault();
           $('#btn-close-raw-json')?.click();
@@ -771,6 +892,16 @@
         } else if (handoffModalOpen) {
           e.preventDefault();
           closeHandoffModal();
+        } else if (drawerOpen) {
+          e.preventDefault();
+          $('#btn-close-drawer')?.click();
+        } else if (openQueueMenus.length) {
+          e.preventDefault();
+          for (const menu of openQueueMenus) {
+            menu.hidden = true;
+            const ctrl = document.querySelector(`[aria-controls="${menu.id}"]`);
+            if (ctrl) ctrl.setAttribute('aria-expanded', 'false');
+          }
         } else if ($('#app-shell')?.classList.contains('sidebar-open')) {
           e.preventDefault();
           setSidebarOpen(false);
@@ -793,15 +924,10 @@
       if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const tag = document.activeElement?.tagName || '';
         if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
-          const searchMap = {
-            triage: '#trg-search',
-            'triage-24h': '#b24-search',
-            'live-feed': '#live-search',
-            'triage-history': '#trghist-search',
-            'triage-exclusions': '#ex-search',
-            'triage-inspector': '#insp-search',
-          };
-          const targetSearch = searchMap[state.view] ? $(searchMap[state.view]) : null;
+          const gs = $('#global-search');
+          const gsVisible = gs && !gs.disabled && gs.offsetParent !== null;
+          const meta = VIEW_SEARCH_MAP[state.view];
+          const targetSearch = gsVisible ? gs : (meta ? $(meta.sel) : null);
           if (targetSearch && !targetSearch.hidden) {
             e.preventDefault();
             targetSearch.focus();
