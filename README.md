@@ -43,3 +43,5 @@ cargo clippy --all-targets
 cp .env.example .env
 docker compose up -d --build
 ```
+
+ 
