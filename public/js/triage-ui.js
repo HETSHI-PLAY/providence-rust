@@ -55,10 +55,19 @@
 
   let triageState = {
     config: null,
+    configLoadSeq: 0,
+    settingsDirty: false,
+    pollSizeTouched: false,
+    b24SizeTouched: false,
     snapshot: null,
     verdictFilter: 'TRUE_POSITIVE',
     tenantFilter: '',
     search: '',
+    page: 1,
+    overview: null,
+    authInitialized: false,
+    sseScope: null,
+    groupAlertsCache: new Map(),
     selectedGroupIds: new Set(),
     expandedGroupIds: new Set(),
     selectedSubAlertsByGroup: new Map(),
@@ -85,6 +94,7 @@
       title: '',
       tenant: '',
       badges: [],
+      ipIntel: [],
       alerts: [],
       search: '',
       selectedIds: new Set(),
@@ -102,10 +112,14 @@
       selectedGroupIds: new Set(),
       expandedGroupIds: new Set(),
       selectedSubAlertsByGroup: new Map(),
+      page: 1,
       pollTimer: null,
     },
     historyData: null,
     statsData: null,
+    evaluationsData: null,
+    evalModalCtx: null,
+    lastFocusEvalModal: null,
     settingsTab: 'wazuh',
     exViewMode: 'canvas',
     exSelectedRuleId: null,
@@ -1182,6 +1196,296 @@
     }
   }
 
+  function renderEvaluationsView(data) {
+    if (!data) return;
+    const sum = data.summary || {};
+    const total = Number(sum.totalEvaluated || 0);
+    const correct = Number(sum.correctCount || 0);
+    const incorrect = Number(sum.incorrectCount || 0);
+    const acc = Number(sum.accuracyPct || 0);
+    const avgScore = Number(sum.avgScore || 0);
+    const tpPrec = Number(sum.tpPrecisionPct || 0);
+    const fnCount = Number(sum.falseNegativeCount || 0);
+    const fpOver = Number(sum.falsePositiveOvercallCount || 0);
+
+    if ($('#tab-triage-evaluations-count')) {
+      $('#tab-triage-evaluations-count').textContent = String(total);
+    }
+    if ($('#eval-summary-pill')) {
+      $('#eval-summary-pill').textContent = `${total} Dinilai (${acc}%)`;
+      $('#eval-summary-pill').className = total > 0 ? 'sync-pill' : 'sync-pill idle';
+    }
+    if ($('#eval-kpi-accuracy')) $('#eval-kpi-accuracy').textContent = `${acc}%`;
+    if ($('#eval-kpi-correct-sub')) $('#eval-kpi-correct-sub').textContent = `${correct} tepat · ${incorrect} dikoreksi`;
+    if ($('#eval-kpi-score')) $('#eval-kpi-score').textContent = `${avgScore.toFixed(2)} / 5`;
+    if ($('#eval-kpi-score-sub')) $('#eval-kpi-score-sub').textContent = total > 0 ? `Dari ${total} evaluasi analis` : 'Skala kualitas 1–5 dari analis';
+    if ($('#eval-kpi-tp-prec')) $('#eval-kpi-tp-prec').textContent = `${tpPrec}%`;
+    if ($('#eval-kpi-fp-over-sub')) $('#eval-kpi-fp-over-sub').textContent = `${fpOver} overcall (TP salah)`;
+    if ($('#eval-kpi-fn')) $('#eval-kpi-fn').textContent = String(fnCount);
+    if ($('#eval-kpi-fn-sub')) $('#eval-kpi-fn-sub').textContent = `${fnCount} dikoreksi jadi True Positive`;
+
+    const modelSel = $('#eval-filter-model');
+    if (modelSel) {
+      const prevM = modelSel.value;
+      const models = Array.isArray(data.models) ? data.models : [];
+      modelSel.innerHTML = ['<option value="">Semua Model</option>', ...models.map((m) => `<option value="${B.esc(m)}">${B.esc(m)}</option>`)].join('');
+      if (models.includes(prevM)) modelSel.value = prevM;
+    }
+
+    const tenantSel = $('#eval-filter-tenant');
+    if (tenantSel) {
+      const prevT = tenantSel.value;
+      const tenants = Array.isArray(data.tenants) ? data.tenants : [];
+      tenantSel.innerHTML = ['<option value="">Semua Tenant</option>', ...tenants.map((t) => `<option value="${B.esc(t)}">${B.esc(t)}</option>`)].join('');
+      if (tenants.includes(prevT)) tenantSel.value = prevT;
+    }
+
+    const mBody = $('#eval-model-tbody');
+    const mEmpty = $('#eval-model-empty');
+    if (mBody && mEmpty) {
+      mBody.innerHTML = '';
+      const rows = Array.isArray(data.byModel) ? data.byModel : [];
+      if (!rows.length) {
+        mEmpty.hidden = false;
+      } else {
+        mEmpty.hidden = true;
+        for (const r of rows) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td class="mono">${B.esc(r.model)}</td>
+            <td class="mono">${r.total}</td>
+            <td class="mono">${r.correct}</td>
+            <td class="mono">${r.incorrect}</td>
+            <td><span class="eval-status-badge ${r.accuracyPct >= 80 ? 'is-ok' : 'is-fix'}">${r.accuracyPct}%</span></td>
+            <td><span class="eval-score-badge">${Number(r.avgScore || 0).toFixed(2)}</span></td>
+          `;
+          mBody.appendChild(tr);
+        }
+      }
+    }
+
+    const cBody = $('#eval-confusion-tbody');
+    if (cBody) {
+      const cf = data.confusion || {};
+      const matrixRows = [
+        { label: 'AI: True Positive', c1: cf.tpAsTp || 0, c2: cf.tpAsReview || 0, c3: cf.tpAsFp || 0, matchCol: 1 },
+        { label: 'AI: Perlu Ditinjau', c1: cf.reviewAsTp || 0, c2: cf.reviewAsReview || 0, c3: cf.reviewAsFp || 0, matchCol: 2 },
+        { label: 'AI: False Positive', c1: cf.fpAsTp || 0, c2: cf.fpAsReview || 0, c3: cf.fpAsFp || 0, matchCol: 3 },
+      ];
+      cBody.innerHTML = matrixRows.map((row) => {
+        const cls = (col, val) => (col === row.matchCol ? 'eval-cell-match' : val > 0 ? 'eval-cell-miss' : '');
+        return `
+          <tr>
+            <td><strong>${row.label}</strong></td>
+            <td class="mono ${cls(1, row.c1)}">${row.c1}</td>
+            <td class="mono ${cls(2, row.c2)}">${row.c2}</td>
+            <td class="mono ${cls(3, row.c3)}">${row.c3}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    const pendingList = $('#eval-pending-list');
+    const pendingEmpty = $('#eval-pending-empty');
+    const pendingCount = $('#eval-pending-count');
+    if (pendingList && pendingEmpty) {
+      pendingList.innerHTML = '';
+      const pending = Array.isArray(data.pendingGroups) ? data.pendingGroups : [];
+      if (pendingCount) pendingCount.textContent = `${pending.length} grup`;
+      if (!pending.length) {
+        pendingEmpty.hidden = false;
+      } else {
+        pendingEmpty.hidden = true;
+        for (const g of pending.slice(0, 30)) {
+          const aiMeta = VERDICT_META[g.aiVerdict] || VERDICT_META.NEEDS_REVIEW;
+          const row = document.createElement('div');
+          row.className = 'eval-pending-row';
+          const statusChip = g.evaluated
+            ? `<span class="eval-status-badge is-ok">Dinilai · Skor ${g.existingScore || 5}/5</span>`
+            : '<span class="chip">Belum Dinilai</span>';
+          row.innerHTML = `
+            <div class="eval-pending-main">
+              <div class="triage-card-badges">
+                <span class="chip ${aiMeta.cls}">AI: ${B.esc(aiMeta.label)}</span>
+                <span class="chip mode-reporting">${B.esc(g.tenant || 'unassigned')}</span>
+                <span class="chip ai-indigo mono">${B.esc(g.aiModel || '—')}</span>
+                <span class="chip">${B.esc(g.alertCount || 0)} alert</span>
+                ${statusChip}
+              </div>
+              <strong>${B.esc(g.incidentTitle || 'Security Incident')}</strong>
+              <span class="field-hint">${B.esc(g.aiReasoning || '—')}</span>
+            </div>
+            <div class="eval-pending-actions">
+              <button type="button" class="btn ghost btn-xs act-eval-agree">Sesuai ✓</button>
+              <button type="button" class="btn ai btn-xs act-eval-open">${g.evaluated ? 'Edit Nilai' : 'Koreksi / Nilai'}</button>
+            </div>
+          `;
+          $('.act-eval-agree', row)?.addEventListener('click', () => {
+            submitEvaluation({
+              groupId: g.groupId,
+              source: g.source,
+              analystVerdict: g.aiVerdict,
+              score: 5,
+              note: '',
+              applyVerdict: false,
+            });
+          });
+          $('.act-eval-open', row)?.addEventListener('click', () => {
+            openEvalModal({
+              groupId: g.groupId,
+              source: g.source,
+              tenant: g.tenant,
+              incidentTitle: g.incidentTitle,
+              aiVerdict: g.aiVerdict,
+              aiModel: g.aiModel,
+              aiReasoning: g.aiReasoning,
+              existingVerdict: g.existingAnalystVerdict,
+              existingScore: g.existingScore,
+            });
+          });
+          pendingList.appendChild(row);
+        }
+      }
+    }
+
+    const hBody = $('#eval-history-tbody');
+    const hEmpty = $('#eval-history-empty');
+    if (hBody && hEmpty) {
+      hBody.innerHTML = '';
+      const entries = Array.isArray(data.items) ? data.items : [];
+      if (!entries.length) {
+        hEmpty.hidden = false;
+      } else {
+        hEmpty.hidden = true;
+        for (const ev of entries) {
+          const aiMeta = VERDICT_META[ev.aiVerdict] || VERDICT_META.NEEDS_REVIEW;
+          const anMeta = VERDICT_META[ev.analystVerdict] || VERDICT_META.NEEDS_REVIEW;
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td class="mono">${B.esc(B.fmtWib(ev.updatedAt || ev.createdAt))}</td>
+            <td>
+              <div><span class="chip mode-reporting">${B.esc(ev.tenant || '—')}</span> <strong>${B.esc(ev.incidentTitle || '—')}</strong></div>
+              <div class="field-hint mono">Rule: ${B.esc((ev.ruleIds || []).join(', ') || '—')} · ${ev.alertCount || 0} alert</div>
+            </td>
+            <td class="mono">${B.esc(ev.aiModel || '—')}</td>
+            <td>
+              <span class="chip ${aiMeta.cls}">${B.esc(aiMeta.label)}</span>
+              <span> → </span>
+              <span class="chip ${anMeta.cls}">${B.esc(anMeta.label)}</span>
+            </td>
+            <td>
+              <span class="eval-score-badge">${ev.score}/5</span>
+              <span class="eval-status-badge ${ev.isCorrect ? 'is-ok' : 'is-fix'}">${ev.isCorrect ? 'Tepat' : 'Dikoreksi'}</span>
+            </td>
+            <td>
+              <div>${B.esc(ev.note || '—')}</div>
+              <div class="field-hint">Oleh: ${B.esc(ev.evaluatedBy || 'analis')}</div>
+            </td>
+            <td>
+              <button type="button" class="btn danger btn-xs act-eval-del">Hapus</button>
+            </td>
+          `;
+          wireDoubleConfirm($('.act-eval-del', tr), 'Konfirmasi Hapus', async () => {
+            try {
+              const delRes = await B.apiFetch(`/api/triage/evaluations/${encodeURIComponent(ev.id)}`, { method: 'DELETE' });
+              if (delRes?.evaluations) {
+                triageState.evaluationsData = delRes.evaluations;
+                renderEvaluationsView(delRes.evaluations);
+              } else {
+                fetchEvaluations(true);
+              }
+              B.toast({ type: 'info', title: 'Data penilaian dihapus' });
+            } catch (err) {
+              B.toast({ type: 'error', title: 'Gagal menghapus penilaian', body: err.message });
+            }
+          });
+          hBody.appendChild(tr);
+        }
+      }
+    }
+  }
+
+  async function fetchEvaluations(silent = false) {
+    const params = new URLSearchParams();
+    const model = ($('#eval-filter-model')?.value || '').trim();
+    const tenant = ($('#eval-filter-tenant')?.value || '').trim();
+    const status = ($('#eval-filter-status')?.value || '').trim();
+    const q = ($('#eval-search')?.value || '').trim();
+    if (model) params.set('model', model);
+    if (tenant) params.set('tenant', tenant);
+    if (status) params.set('status', status);
+    if (q) params.set('q', q);
+    const qs = params.toString();
+    try {
+      const res = await B.apiFetch('/api/triage/evaluations' + (qs ? `?${qs}` : ''));
+      if (res?.ok) {
+        triageState.evaluationsData = res;
+        renderEvaluationsView(res);
+      }
+    } catch (err) {
+      if (!silent) B.toast({ type: 'error', title: 'Gagal memuat data penilaian AI', body: err.message });
+    }
+  }
+
+  function closeEvalModal() {
+    const modal = $('#eval-modal');
+    if (modal) modal.hidden = true;
+    triageState.evalModalCtx = null;
+    if (triageState.lastFocusEvalModal && typeof triageState.lastFocusEvalModal.focus === 'function') {
+      try { triageState.lastFocusEvalModal.focus(); } catch {}
+    }
+    triageState.lastFocusEvalModal = null;
+  }
+
+  function openEvalModal(ctx) {
+    const modal = $('#eval-modal');
+    if (!modal || !ctx) return;
+    triageState.lastFocusEvalModal = document.activeElement;
+    triageState.evalModalCtx = ctx;
+    if ($('#eval-modal-title')) $('#eval-modal-title').textContent = `Nilai AI: ${ctx.incidentTitle || 'Security Incident'}`;
+    if ($('#eval-modal-meta')) {
+      const aiMeta = VERDICT_META[ctx.aiVerdict] || VERDICT_META.NEEDS_REVIEW;
+      const modelTxt = ctx.aiModel ? ` · Model: ${ctx.aiModel}` : '';
+      $('#eval-modal-meta').textContent = `Tenant: ${ctx.tenant || '—'} · Verdict AI: ${aiMeta.label}${modelTxt}`;
+    }
+    if ($('#eval-modal-reasoning')) $('#eval-modal-reasoning').textContent = ctx.aiReasoning || '—';
+    const targetVerdict = ctx.existingVerdict || ctx.aiVerdict || 'NEEDS_REVIEW';
+    if ($('#eval-modal-verdict')) $('#eval-modal-verdict').value = targetVerdict;
+    const defaultScore = ctx.existingScore || (targetVerdict === ctx.aiVerdict ? 5 : 2);
+    if ($('#eval-modal-score')) $('#eval-modal-score').value = String(defaultScore);
+    if ($('#eval-modal-apply')) $('#eval-modal-apply').checked = true;
+    if ($('#eval-modal-note')) $('#eval-modal-note').value = ctx.existingNote || '';
+    modal.hidden = false;
+    $('#eval-modal-verdict')?.focus();
+  }
+
+  async function submitEvaluation(payload) {
+    const res = await B.apiFetch('/api/triage/evaluations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res?.evaluations) {
+      triageState.evaluationsData = res.evaluations;
+      renderEvaluationsView(res.evaluations);
+    }
+    if (res?.snapshot) {
+      if (res.source === 'batch24h') {
+        triageState.batch24h.snapshot = res.snapshot;
+        renderBatch24hView();
+      } else {
+        triageState.snapshot = res.snapshot;
+        renderTriageView();
+      }
+    }
+    const ev = res?.evaluation;
+    B.toast({
+      type: ev?.isCorrect ? 'success' : 'info',
+      title: ev?.isCorrect ? 'Verdict AI dinilai tepat' : 'Verdict AI dikoreksi & disimpan',
+      body: ev ? `Skor ${ev.score}/5 · Model ${ev.aiModel || '—'}` : '',
+    });
+    return res;
+  }
+
   const DEFAULT_OLLAMA_PARAMS = {
     temperature: 0.1,
     numCtx: 12288,
@@ -1196,8 +1500,42 @@
     useJsonSchema: true,
   };
 
+  function parseNonNegInt(raw, fallback = 0) {
+    const s = String(raw ?? '').trim();
+    if (s === '') return fallback;
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.floor(n);
+  }
+
+  function parseNumOr(raw, fallback) {
+    const s = String(raw ?? '').trim();
+    if (s === '') return fallback;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function syncConfigToSnapshot(cfg) {
+    if (!cfg || !triageState.snapshot) return;
+    triageState.snapshot.workerEnabled = Boolean(cfg.workerEnabled);
+    triageState.snapshot.aiEnabled = cfg.aiEnabled !== false;
+    if (!triageState.snapshot.workerStatus) triageState.snapshot.workerStatus = {};
+    const ws = triageState.snapshot.workerStatus;
+    ws.aiModel = cfg.ollama?.model || '';
+    ws.aiActive = cfg.aiEnabled !== false;
+    ws.ollamaConfigured = Boolean(String(cfg.ollama?.baseUrl || '').trim() && String(cfg.ollama?.model || '').trim());
+    ws.wazuhConfigured = Boolean(String(cfg.wazuh?.url || '').trim());
+    updateWorkerButtonsUi();
+  }
+
+  function setSettingsDirty(flag) {
+    triageState.settingsDirty = Boolean(flag);
+    const pill = $('#settings-dirty-pill');
+    if (pill) pill.hidden = !triageState.settingsDirty;
+  }
+
   function switchSettingsSubTab(tab) {
-    const mode = (tab === 'ollama' || tab === 'diptera') ? tab : 'wazuh';
+    const mode = (tab === 'ollama' || tab === 'diptera' || tab === 'ipintel') ? tab : 'wazuh';
     triageState.settingsTab = mode;
     $('#set-mode-wazuh')?.classList.toggle('active', mode === 'wazuh');
     $('#set-mode-wazuh')?.setAttribute('aria-pressed', String(mode === 'wazuh'));
@@ -1205,11 +1543,14 @@
     $('#set-mode-ollama')?.setAttribute('aria-pressed', String(mode === 'ollama'));
     $('#set-mode-diptera')?.classList.toggle('active', mode === 'diptera');
     $('#set-mode-diptera')?.setAttribute('aria-pressed', String(mode === 'diptera'));
+    $('#set-mode-ipintel')?.classList.toggle('active', mode === 'ipintel');
+    $('#set-mode-ipintel')?.setAttribute('aria-pressed', String(mode === 'ipintel'));
 
     if ($('#settings-wazuh-panel')) $('#settings-wazuh-panel').hidden = mode !== 'wazuh';
     if ($('#settings-ollama-panel')) $('#settings-ollama-panel').hidden = mode !== 'ollama';
     if ($('#settings-diptera-panel')) $('#settings-diptera-panel').hidden = mode !== 'diptera';
-    loadTriageConfig();
+    if ($('#settings-ipintel-panel')) $('#settings-ipintel-panel').hidden = mode !== 'ipintel';
+    if (!triageState.config) loadTriageConfig();
   }
 
   function fillTriageConfigForm(cfg) {
@@ -1218,6 +1559,7 @@
     const w = cfg.wazuh || {};
     const o = cfg.ollama || {};
     const d = cfg.diptera || {};
+    const ipi = cfg.ipIntel || {};
     if (typeof B.setDipteraConfig === 'function') {
       B.setDipteraConfig(d);
     }
@@ -1239,6 +1581,13 @@
     if ($('#trg-max-level')) $('#trg-max-level').value = String(w.maxRuleLevel ?? 15);
     if ($('#trg-poll-min')) $('#trg-poll-min').value = String(w.pollIntervalMin ?? 3);
     if ($('#trg-live-sec')) $('#trg-live-sec').value = String(w.liveRefreshSec ?? 10);
+    if ($('#trg-default-fetch-size')) $('#trg-default-fetch-size').value = String(w.defaultFetchSize ?? 0);
+    if (!triageState.pollSizeTouched && $('#trg-poll-size')) {
+      $('#trg-poll-size').value = String(w.defaultFetchSize ?? 0);
+    }
+    if (!triageState.b24SizeTouched && $('#b24-size')) {
+      $('#b24-size').value = String(w.defaultFetchSize ?? 0);
+    }
     if ($('#trg-tenant-mapping')) $('#trg-tenant-mapping').value = JSON.stringify(w.tenantMapping || {}, null, 2);
     if ($('#trg-worker-enabled')) $('#trg-worker-enabled').checked = Boolean(cfg.workerEnabled);
     if ($('#trg-ai-enabled')) $('#trg-ai-enabled').checked = cfg.aiEnabled !== false;
@@ -1258,7 +1607,28 @@
     if ($('#trg-ollama-json-schema')) $('#trg-ollama-json-schema').checked = o.useJsonSchema !== false;
     if ($('#trg-system-prompt')) $('#trg-system-prompt').value = o.systemPrompt || '';
 
+    const ipIntelMode = ipi.mode === 'postgres' ? 'postgres' : 'sidecar';
+    if ($('#trg-ipintel-enabled')) $('#trg-ipintel-enabled').checked = Boolean(ipi.enabled);
+    if ($('#trg-ipintel-mode')) $('#trg-ipintel-mode').value = ipIntelMode;
+    if ($('#trg-ipintel-sidecar-url')) $('#trg-ipintel-sidecar-url').value = ipi.sidecarUrl || 'http://127.0.0.1:8899';
+    if ($('#trg-ipintel-host')) $('#trg-ipintel-host').value = ipi.pgHost || '127.0.0.1';
+    if ($('#trg-ipintel-port')) $('#trg-ipintel-port').value = String(ipi.pgPort ?? 5433);
+    if ($('#trg-ipintel-db')) $('#trg-ipintel-db').value = ipi.pgDatabase || '';
+    if ($('#trg-ipintel-user')) $('#trg-ipintel-user').value = ipi.pgUser || 'ip_intel_read_login';
+    if ($('#trg-ipintel-pass')) {
+      $('#trg-ipintel-pass').value = '';
+      $('#trg-ipintel-pass').placeholder = ipi.hasPassword
+        ? 'Tersimpan aman di server (isi hanya untuk ganti)'
+        : 'Masukkan password role read-only';
+    }
+    if ($('#trg-ipintel-ssl')) $('#trg-ipintel-ssl').value = ipi.pgSslMode || 'disable';
+    if ($('#trg-ipintel-timeout')) $('#trg-ipintel-timeout').value = String(ipi.queryTimeoutSec ?? 5);
+    if ($('#trg-ipintel-cache-ttl')) $('#trg-ipintel-cache-ttl').value = String(ipi.cacheTtlSec ?? 300);
+    if ($('#trg-ipintel-max-prompt')) $('#trg-ipintel-max-prompt').value = String(ipi.maxPromptIps ?? 5);
+    syncIpIntelModeUi(ipIntelMode);
+
     triageState.exclusions = Array.isArray(cfg.exclusionRules) ? cfg.exclusionRules : [];
+    setSettingsDirty(false);
     renderSidebarTenants();
     renderExclusionsPage();
     updateWorkerButtonsUi();
@@ -1286,10 +1656,11 @@
       username: ($('#trg-wazuh-user')?.value || '').trim(),
       allowSelfSigned: Boolean($('#trg-wazuh-insecure')?.checked),
       severityPreset: $('#trg-sev-preset')?.value || 'medium_critical',
-      minRuleLevel: Number($('#trg-min-level')?.value || 7),
-      maxRuleLevel: Number($('#trg-max-level')?.value || 15),
-      pollIntervalMin: Number($('#trg-poll-min')?.value || 3),
-      liveRefreshSec: Number($('#trg-live-sec')?.value || 10),
+      minRuleLevel: parseNumOr($('#trg-min-level')?.value, 7),
+      maxRuleLevel: parseNumOr($('#trg-max-level')?.value, 15),
+      pollIntervalMin: parseNumOr($('#trg-poll-min')?.value, 3),
+      liveRefreshSec: parseNumOr($('#trg-live-sec')?.value, 10),
+      defaultFetchSize: parseNonNegInt($('#trg-default-fetch-size')?.value, 0),
       tenantMapping,
     };
     const passVal = $('#trg-wazuh-pass')?.value || '';
@@ -1307,14 +1678,14 @@
       ollama: {
         baseUrl: ($('#trg-ollama-url')?.value || '').trim(),
         model: ($('#trg-ollama-model')?.value || '').trim(),
-        numCtx: Number($('#trg-ollama-num-ctx')?.value || DEFAULT_OLLAMA_PARAMS.numCtx),
-        numPredict: Number($('#trg-ollama-num-predict')?.value || DEFAULT_OLLAMA_PARAMS.numPredict),
-        temperature: Number($('#trg-ollama-temp')?.value ?? DEFAULT_OLLAMA_PARAMS.temperature),
-        topP: Number($('#trg-ollama-top-p')?.value ?? DEFAULT_OLLAMA_PARAMS.topP),
-        topK: Number($('#trg-ollama-top-k')?.value || DEFAULT_OLLAMA_PARAMS.topK),
-        repeatPenalty: Number($('#trg-ollama-repeat-penalty')?.value ?? DEFAULT_OLLAMA_PARAMS.repeatPenalty),
-        microBatchSize: Number($('#trg-ollama-batch-size')?.value || DEFAULT_OLLAMA_PARAMS.microBatchSize),
-        timeoutSec: Number($('#trg-ollama-timeout')?.value || DEFAULT_OLLAMA_PARAMS.timeoutSec),
+        numCtx: parseNumOr($('#trg-ollama-num-ctx')?.value, DEFAULT_OLLAMA_PARAMS.numCtx),
+        numPredict: parseNumOr($('#trg-ollama-num-predict')?.value, DEFAULT_OLLAMA_PARAMS.numPredict),
+        temperature: parseNumOr($('#trg-ollama-temp')?.value, DEFAULT_OLLAMA_PARAMS.temperature),
+        topP: parseNumOr($('#trg-ollama-top-p')?.value, DEFAULT_OLLAMA_PARAMS.topP),
+        topK: parseNumOr($('#trg-ollama-top-k')?.value, DEFAULT_OLLAMA_PARAMS.topK),
+        repeatPenalty: parseNumOr($('#trg-ollama-repeat-penalty')?.value, DEFAULT_OLLAMA_PARAMS.repeatPenalty),
+        microBatchSize: parseNumOr($('#trg-ollama-batch-size')?.value, DEFAULT_OLLAMA_PARAMS.microBatchSize),
+        timeoutSec: parseNumOr($('#trg-ollama-timeout')?.value, DEFAULT_OLLAMA_PARAMS.timeoutSec),
         keepAlive: ($('#trg-ollama-keep-alive')?.value || DEFAULT_OLLAMA_PARAMS.keepAlive).trim(),
         think: Boolean($('#trg-ollama-think')?.checked),
         useJsonSchema: Boolean($('#trg-ollama-json-schema')?.checked),
@@ -1324,10 +1695,16 @@
   }
 
   async function loadTriageConfig() {
+    const seq = ++triageState.configLoadSeq;
     try {
       const res = await B.apiFetch('/api/triage/config');
-      if (res?.config) fillTriageConfigForm(res.config);
+      if (seq !== triageState.configLoadSeq) return;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
     } catch (err) {
+      if (seq !== triageState.configLoadSeq) return;
       B.toast({ type: 'error', title: 'Gagal memuat konfigurasi triage', body: err.message });
     }
   }
@@ -1335,30 +1712,83 @@
   async function saveWazuhConfig() {
     const payload = buildWazuhConfigPayload();
     if (!payload) return;
+    const btn = $('#btn-save-wazuh-cfg');
+    if (btn) btn.disabled = true;
     try {
       const res = await B.apiFetch('/api/triage/config', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res?.config) fillTriageConfigForm(res.config);
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
       B.toast({ type: 'success', title: 'Konfigurasi Wazuh Indexer disimpan' });
       fetchTriageQueue(true);
     } catch (err) {
       B.toast({ type: 'error', title: 'Gagal menyimpan konfigurasi Wazuh', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
   async function saveOllamaConfig() {
     const payload = buildOllamaConfigPayload();
+    const btn = $('#btn-save-ollama-cfg');
+    if (btn) btn.disabled = true;
     try {
       const res = await B.apiFetch('/api/triage/config', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res?.config) fillTriageConfigForm(res.config);
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
       B.toast({ type: 'success', title: 'Konfigurasi Ollama AI disimpan' });
     } catch (err) {
       B.toast({ type: 'error', title: 'Gagal menyimpan konfigurasi Ollama', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function saveAllSettings() {
+    const wazuhPayload = buildWazuhConfigPayload();
+    if (!wazuhPayload) return;
+    const ollamaPayload = buildOllamaConfigPayload();
+    const dipteraPayload = buildDipteraConfigPayload();
+    const ipIntelPayload = buildIpIntelConfigPayload();
+    const payload = {
+      ...wazuhPayload,
+      ...ollamaPayload,
+      ...dipteraPayload,
+      ...ipIntelPayload,
+    };
+    const btn = $('#btn-save-all-settings');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await B.apiFetch('/api/triage/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
+      B.toast({
+        type: 'success',
+        title: 'Semua pengaturan disimpan aman',
+        body: 'Konfigurasi Wazuh, Ollama, Diptera, dan IP Intel tersimpan terenkripsi di server.',
+      });
+      fetchTriageQueue(true);
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal menyimpan semua pengaturan', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1378,15 +1808,23 @@
 
   async function saveDipteraConfig() {
     const payload = buildDipteraConfigPayload();
+    const btn = $('#btn-save-diptera-cfg');
+    if (btn) btn.disabled = true;
     try {
       const res = await B.apiFetch('/api/triage/config', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res?.config) fillTriageConfigForm(res.config);
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
       B.toast({ type: 'success', title: 'Pengaturan integrasi Diptera & tenant disimpan' });
     } catch (err) {
       B.toast({ type: 'error', title: 'Gagal menyimpan integrasi Diptera', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1404,6 +1842,52 @@
       showInlineStatus(msgEl, true, `Terhubung ke ${res.clusterName} (${res.status}) · ${res.latencyMs} ms${countText}`);
     } catch (err) {
       showInlineStatus(msgEl, false, err.message);
+    }
+  }
+
+  async function handleResolveTenants(btnEl, msgEl) {
+    const wazuhPayload = buildWazuhConfigPayload();
+    if (!wazuhPayload) return;
+    const dipteraPayload = buildDipteraConfigPayload();
+    const targetMsg = msgEl || $('#trg-resolve-tenants-msg');
+    if (btnEl) btnEl.disabled = true;
+    showInlineStatus(targetMsg, true, 'Menemukan tenant dari Wazuh Indexer & riwayat alert…');
+    try {
+      const res = await B.apiFetch('/api/triage/resolve-tenants', {
+        method: 'POST',
+        body: JSON.stringify({
+          wazuh: wazuhPayload.wazuh,
+          tenantMapping: wazuhPayload.wazuh?.tenantMapping,
+          knownTenants: dipteraPayload.knownTenants,
+        }),
+      });
+      if (res?.config) fillTriageConfigForm(res.config);
+      const added = Array.isArray(res?.addedTenants) ? res.addedTenants : [];
+      const total = res?.discoveredCount ?? (res?.knownTenants?.length || 0);
+      const reassigned = res?.reassignedGroups || 0;
+      const scanned = res?.wazuhAgentsScanned || 0;
+      const unmatched = Array.isArray(res?.unmatchedAgents) ? res.unmatchedAgents : [];
+      const parts = [
+        `${total} tenant aktif`,
+        added.length ? `+${added.length} baru (${added.join(', ')})` : 'tidak ada tenant baru',
+      ];
+      if (reassigned > 0) parts.push(`${reassigned} grup di-remap`);
+      if (res?.wazuhChecked) parts.push(`${scanned} agent Wazuh dipindai`);
+      if (unmatched.length) parts.push(`${unmatched.length} agent belum terpetakan`);
+      const summary = res?.warning ? `${parts.join(' · ')} — ${res.warning}` : parts.join(' · ');
+      showInlineStatus(targetMsg, !res?.warning, summary);
+      B.toast({
+        type: res?.warning ? 'info' : 'success',
+        title: 'Resolve Tenant selesai',
+        body: summary,
+      });
+      fetchTriageQueue(true);
+      fetchBatch24h(true);
+    } catch (err) {
+      showInlineStatus(targetMsg, false, err.message);
+      B.toast({ type: 'error', title: 'Gagal resolve tenant', body: err.message });
+    } finally {
+      if (btnEl) btnEl.disabled = false;
     }
   }
 
@@ -1427,6 +1911,201 @@
     } catch (err) {
       showInlineStatus(msgEl, false, err.message);
     }
+  }
+
+  function syncIpIntelModeUi(modeVal) {
+    const mode = modeVal === 'postgres' ? 'postgres' : 'sidecar';
+    if ($('#trg-ipintel-sidecar-fields')) $('#trg-ipintel-sidecar-fields').hidden = mode !== 'sidecar';
+    if ($('#trg-ipintel-pg-fields')) $('#trg-ipintel-pg-fields').hidden = mode !== 'postgres';
+  }
+
+  function buildIpIntelConfigPayload() {
+    const mode = $('#trg-ipintel-mode')?.value === 'postgres' ? 'postgres' : 'sidecar';
+    const ipIntel = {
+      enabled: Boolean($('#trg-ipintel-enabled')?.checked),
+      mode,
+      sidecarUrl: ($('#trg-ipintel-sidecar-url')?.value || 'http://127.0.0.1:8899').trim().replace(/\/+$/, ''),
+      pgHost: ($('#trg-ipintel-host')?.value || '127.0.0.1').trim(),
+      pgPort: Number($('#trg-ipintel-port')?.value || 5433),
+      pgDatabase: ($('#trg-ipintel-db')?.value || '').trim(),
+      pgUser: ($('#trg-ipintel-user')?.value || 'ip_intel_read_login').trim(),
+      pgSslMode: $('#trg-ipintel-ssl')?.value || 'disable',
+      queryTimeoutSec: Number($('#trg-ipintel-timeout')?.value || 5),
+      cacheTtlSec: Number($('#trg-ipintel-cache-ttl')?.value || 300),
+      maxPromptIps: Number($('#trg-ipintel-max-prompt')?.value || 5),
+    };
+    const passVal = $('#trg-ipintel-pass')?.value || '';
+    if (passVal) ipIntel.pgPassword = passVal;
+    return { ipIntel };
+  }
+
+  async function saveIpIntelConfig() {
+    const payload = buildIpIntelConfigPayload();
+    const btn = $('#btn-save-ipintel-cfg');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await B.apiFetch('/api/triage/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
+      B.toast({ type: 'success', title: 'Pengaturan IP Intel Neuropetra disimpan' });
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal menyimpan pengaturan IP Intel', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testIpIntel() {
+    const msgEl = $('#trg-ipintel-test-msg');
+    const payload = buildIpIntelConfigPayload();
+    const isPg = payload.ipIntel.mode === 'postgres';
+    showInlineStatus(
+      msgEl,
+      true,
+      isPg ? 'Menguji koneksi ke PostgreSQL IP Intel…' : 'Menguji koneksi ke Neuropetra Sidecar (/ip-intel)…',
+    );
+    try {
+      const res = await B.apiFetch('/api/triage/test-ip-intel', {
+        method: 'POST',
+        body: JSON.stringify({ ipIntel: payload.ipIntel }),
+      });
+      if (res.mode === 'sidecar') {
+        const msg = `Neuropetra Sidecar terhubung (${res.latencyMs} ms) · ${res.sidecarUrl || payload.ipIntel.sidecarUrl} · Endpoint /ip-intel aktif`;
+        showInlineStatus(msgEl, true, msg);
+        return;
+      }
+      const tables = Array.isArray(res.tablesFound) && res.tablesFound.length
+        ? res.tablesFound.join(', ')
+        : 'tidak ada tabel ip_intel_* ditemukan';
+      const counts = [];
+      if (typeof res.cacheCount === 'number') counts.push(`cache: ${res.cacheCount}`);
+      if (typeof res.reputationCount === 'number') counts.push(`rep: ${res.reputationCount}`);
+      if (typeof res.eventsCount === 'number') counts.push(`events: ${res.eventsCount}`);
+      const countText = counts.length ? ` · ${counts.join(', ')}` : '';
+      const msg = `PostgreSQL terhubung (${res.latencyMs} ms) · Tabel: ${tables}${countText}${res.warning ? ` — ${res.warning}` : ''}`;
+      showInlineStatus(msgEl, !res.warning, msg);
+    } catch (err) {
+      showInlineStatus(msgEl, false, err.message);
+    }
+  }
+
+  async function enrichIpIntelQueue(btnEl) {
+    const msgEl = $('#trg-ipintel-test-msg');
+    if (btnEl) btnEl.disabled = true;
+    showInlineStatus(msgEl, true, 'Memperkaya grup antrean aktif dengan IP Intel lokal…');
+    try {
+      const res = await B.apiFetch('/api/triage/enrich-ip-intel', {
+        method: 'POST',
+        body: '{}',
+      });
+      if (res?.snapshot) {
+        triageState.snapshot = res.snapshot;
+        renderTriageView();
+        refreshInspectorIfOpen();
+      }
+      await fetchBatch24h(true);
+      const summary = `Selesai · ${res.enrichedIps || 0} IP cocok · ${res.updatedQueueGroups || 0} grup antrean & ${res.updatedBatchGroups || 0} grup 24h diperkaya`;
+      showInlineStatus(msgEl, true, summary);
+      B.toast({ type: 'success', title: 'Pengayaan IP Intel selesai', body: summary });
+    } catch (err) {
+      showInlineStatus(msgEl, false, err.message);
+      B.toast({ type: 'error', title: 'Gagal memperkaya IP Intel', body: err.message });
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  function intelVerdictClass(verdict) {
+    const v = String(verdict || '').toLowerCase();
+    if (v.includes('malicious')) return 'intel-malicious';
+    if (v.includes('suspicious')) return 'intel-suspicious';
+    if (v.includes('low') || v.includes('cdn')) return 'intel-low';
+    return 'intel-unknown';
+  }
+
+  function renderIpIntelCardBadges(ipIntel) {
+    if (!Array.isArray(ipIntel) || !ipIntel.length) return '';
+    const top = ipIntel[0];
+    const cls = intelVerdictClass(top.verdict);
+    const crit = ipIntel.some((x) => x.hasCriticalOutcome);
+    const chips = [
+      `<span class="chip ${cls}" title="Skor komposit IP Intel lokal (${B.esc(top.ip)})">Intel: ${B.esc(top.verdict || 'Unknown')} (${B.esc(top.compositeScore ?? 0)})</span>`,
+    ];
+    if (crit) {
+      chips.push('<span class="chip intel-critical" title="IP memiliki histori outcome success/allowed (+35)">Critical Outcome</span>');
+    }
+    return chips.join('');
+  }
+
+  function renderIpIntelStripHtml(ipIntel) {
+    if (!Array.isArray(ipIntel) || !ipIntel.length) return '';
+    const pills = ipIntel.slice(0, 4).map((it) => {
+      const cls = intelVerdictClass(it.verdict);
+      const metaParts = [
+        `${it.verdict || 'Unknown'} (${it.compositeScore ?? 0})`,
+      ];
+      if (typeof it.abuseScore === 'number') metaParts.push(`Abuse ${it.abuseScore}`);
+      if (typeof it.vtMalicious === 'number' && it.vtMalicious > 0) metaParts.push(`VT ${it.vtMalicious}`);
+      const origin = [it.countryCode, it.isp, it.asn].filter(Boolean).join(' · ');
+      if (origin) metaParts.push(origin);
+      if (it.hasCriticalOutcome) metaParts.push('Critical Outcome');
+      return `<span class="ip-intel-chip ${cls}"><strong class="mono">${B.esc(it.ip)}</strong><span>${B.esc(metaParts.join(' · '))}</span></span>`;
+    });
+    if (ipIntel.length > 4) {
+      pills.push(`<span class="ip-intel-chip">+${ipIntel.length - 4} IP lain</span>`);
+    }
+    return `<div class="ip-intel-strip">${pills.join('')}</div>`;
+  }
+
+  function renderIpIntelDossierHtml(ipIntel) {
+    if (!Array.isArray(ipIntel) || !ipIntel.length) return '';
+    return ipIntel.map((it) => {
+      const cls = intelVerdictClass(it.verdict);
+      const abuseTxt = typeof it.abuseScore === 'number' ? String(it.abuseScore) : '—';
+      const vtTxt = typeof it.vtMalicious === 'number' ? String(it.vtMalicious) : '—';
+      const originTxt = [it.countryCode, it.isp, it.asn].filter(Boolean).join(' · ') || '—';
+      const outcomeEntries = it.outcomeCounts && typeof it.outcomeCounts === 'object'
+        ? Object.entries(it.outcomeCounts).map(([k, v]) => `${k}:${v}`).join(', ')
+        : '—';
+      const subnetTxt = it.subnet24
+        ? `${it.subnet24}${Array.isArray(it.relatedIps) && it.relatedIps.length ? ` (${it.relatedIps.length} IP lain)` : ''}`
+        : '—';
+      const targetTxt = Array.isArray(it.targetHosts) && it.targetHosts.length
+        ? `${it.targetHosts.slice(0, 4).join(', ')}${it.targetHosts.length > 4 ? ` (+${it.targetHosts.length - 4})` : ''}`
+        : '—';
+      const tags = [
+        ...(Array.isArray(it.attackTypes) ? it.attackTypes.slice(0, 4).map((a) => `<span class="chip">${B.esc(a)}</span>`) : []),
+        ...(Array.isArray(it.mitreTactics) ? it.mitreTactics.slice(0, 4).map((m) => `<span class="chip ai-indigo">${B.esc(m)}</span>`) : []),
+      ].join('');
+
+      return `
+        <div class="ip-intel-card ${cls}">
+          <div class="ip-intel-card-head">
+            <span class="ip-intel-card-ip">${B.esc(it.ip)}</span>
+            <div class="triage-card-badges">
+              <span class="chip ${cls}">${B.esc(it.verdict || 'Unknown')} (${B.esc(it.compositeScore ?? 0)})</span>
+              ${it.reputationSource ? `<span class="chip">${B.esc(it.reputationSource)}</span>` : ''}
+              ${it.hasCriticalOutcome ? '<span class="chip intel-critical">Critical Outcome (+35)</span>' : ''}
+            </div>
+          </div>
+          <div class="ip-intel-card-grid">
+            <div><span>Reputasi:</span> <strong>Abuse ${B.esc(abuseTxt)} · VT ${B.esc(vtTxt)}</strong></div>
+            <div><span>Origin / ASN:</span> <strong>${B.esc(originTxt)}</strong></div>
+            <div><span>Total Alert:</span> <strong>${B.esc(it.totalAlertCount ?? 0)}</strong></div>
+            <div><span>Outcomes:</span> <strong class="mono">${B.esc(outcomeEntries || '—')}</strong></div>
+            <div><span>Subnet /24:</span> <strong class="mono">${B.esc(subnetTxt)}</strong></div>
+            <div><span>Target Hosts:</span> <strong>${B.esc(targetTxt)}</strong></div>
+          </div>
+          ${tags ? `<div class="ip-intel-card-tags">${tags}</div>` : ''}
+        </div>
+      `;
+    }).join('');
   }
 
   /* ---------------- Triage Queue (View: triage) ---------------- */
@@ -1468,8 +2147,18 @@
     const aiEnabled = (triageState.snapshot?.aiEnabled ?? triageState.config?.aiEnabled) !== false;
     const ws = triageState.snapshot?.workerStatus || {};
     const running = Boolean(ws.running);
-    const phase = String(ws.phase || (running ? 'fetching_wazuh' : 'idle'));
-    const manualWaiting = Boolean($('#btn-triage-poll-now')?.disabled);
+    const phase = String(ws.phase || (running ? 'fetching' : 'idle'));
+    const manualWaiting = Boolean(
+      $('#btn-triage-poll-now')?.disabled
+      || $('#btn-trg-resume-catchup')?.disabled
+      || $('#btn-trg-reanalyze-ai')?.disabled,
+    );
+    const activeRun = running || manualWaiting;
+
+    const trgCancelBtn = $('#btn-triage-cancel');
+    if (trgCancelBtn) trgCancelBtn.hidden = !activeRun;
+    const progCancelBtn = $('#btn-trg-progress-cancel');
+    if (progCancelBtn) progCancelBtn.hidden = !activeRun;
 
     const workerToggleBtn = $('#btn-triage-worker-toggle');
     if (workerToggleBtn) {
@@ -1496,13 +2185,15 @@
     if (statusEl) {
       if (running) {
         statusEl.textContent =
-          phase === 'analyzing_ai'
+          (phase === 'analyzing' || phase === 'analyzing_ai')
             ? 'AI Menganalisis…'
             : phase === 'filtering'
               ? 'Menyaring Exclude…'
               : phase === 'grouping'
                 ? 'Mengelompokkan…'
-                : 'Menarik Wazuh…';
+                : phase === 'queuing'
+                  ? 'Memasukkan Antrean…'
+                  : 'Menarik Wazuh…';
         statusEl.className = 'sync-pill';
       } else if (enabled) {
         statusEl.textContent = 'Polling ON';
@@ -1549,9 +2240,12 @@
       const eCnt = Number(running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
       const aCnt = Number(running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
       const dur = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '';
-      if (running || manualWaiting) {
+      if (activeRun) {
         const batchSuffix = ws.totalChunks > 0 ? ` (${ws.processedChunks || 0}/${ws.totalChunks})` : '';
         phaseEl.textContent = `${ws.phaseMessage || 'Memproses…'}${batchSuffix}`;
+        phaseEl.title = phaseEl.textContent;
+      } else if (phase === 'cancelled') {
+        phaseEl.textContent = ws.phaseMessage || 'AI Triage dibatalkan oleh analis.';
         phaseEl.title = phaseEl.textContent;
       } else if (ws.lastError) {
         phaseEl.textContent = `Error: ${ws.lastError}`;
@@ -1593,12 +2287,12 @@
     const progTrack = $('#trg-poll-progress-track');
     const progFill = $('#trg-poll-progress-fill');
     if (progBox) {
-      if (running || manualWaiting) {
+      if (activeRun) {
         progBox.hidden = false;
         if (progMsg && ws.phaseMessage) progMsg.textContent = ws.phaseMessage;
         const totalChunks = Number(ws.totalChunks || 0);
         const doneChunks = Number(ws.processedChunks || 0);
-        if (phase === 'analyzing_ai' && totalChunks > 0) {
+        if ((phase === 'analyzing' || phase === 'analyzing_ai') && totalChunks > 0) {
           const pct = Math.max(5, Math.min(100, Math.round((doneChunks / totalChunks) * 100)));
           if (progPct) progPct.textContent = `${doneChunks}/${totalChunks} batch (${pct}%)`;
           if (progTrack) progTrack.setAttribute('aria-valuenow', String(pct));
@@ -1754,8 +2448,8 @@
       const grp = allGroups.find((g) => g.group_id === gid);
       if (!grp) {
         selectedSubAlertsByGroup.delete(gid);
-      } else {
-        const alertSet = new Set((grp.alerts || []).map((a) => a.alert_id));
+      } else if (Array.isArray(grp.alerts) && grp.alerts.length > 0) {
+        const alertSet = new Set(grp.alerts.map((a) => a.alert_id));
         for (const aid of [...set]) {
           if (!alertSet.has(aid)) set.delete(aid);
         }
@@ -1816,6 +2510,8 @@
       incidentTitle: res.incidentTitle,
       workspace: targetWs,
       handoffToken: res.handoffToken,
+      ipIntel: res.ipIntel || [],
+      ipIntelSummary: res.ipIntelSummary || '',
     });
     if (res.snapshot) {
       if (isBatch24h) {
@@ -2068,13 +2764,63 @@
     }
     if (res?.snapshot) {
       if (isBatch24h) {
+        mergeCachedAlerts(res.snapshot.groups, true);
         triageState.batch24h.snapshot = res.snapshot;
         renderBatch24hView();
       } else {
+        mergeCachedAlerts(res.snapshot.groups, false);
         triageState.snapshot = res.snapshot;
         renderTriageView();
       }
     }
+  }
+
+  function mergeCachedAlerts(groups, isBatch24h = false) {
+    if (!Array.isArray(groups)) return;
+    const prefix = isBatch24h ? 'b24:' : 'queue:';
+    for (const g of groups) {
+      if (!g || !g.group_id) continue;
+      const key = prefix + g.group_id;
+      const expectedCount = Number(g.alert_count || g.alerts?.length || 0);
+      if (Array.isArray(g.alerts) && g.alerts.length > 0) {
+        triageState.groupAlertsCache.set(key, {
+          alertCount: expectedCount || g.alerts.length,
+          alerts: g.alerts,
+        });
+      } else {
+        const cached = triageState.groupAlertsCache.get(key);
+        if (cached && cached.alertCount === expectedCount) {
+          g.alerts = cached.alerts;
+        } else if (cached) {
+          triageState.groupAlertsCache.delete(key);
+        }
+      }
+    }
+  }
+
+  async function ensureGroupAlertsLoaded(groupId, isBatch24h = false) {
+    if (!groupId) return null;
+    const srcGroups = isBatch24h ? triageState.batch24h.snapshot?.groups : triageState.snapshot?.groups;
+    const grp = (srcGroups || []).find((g) => g.group_id === groupId);
+    if (!grp) return null;
+    if (Array.isArray(grp.alerts) && grp.alerts.length > 0) {
+      mergeCachedAlerts([grp], isBatch24h);
+      return grp;
+    }
+    const sourceParam = isBatch24h ? 'batch24h' : 'queue';
+    const res = await B.apiFetch(`/api/triage/groups/${encodeURIComponent(groupId)}?source=${sourceParam}`);
+    if (res?.group) {
+      const alerts = Array.isArray(res.group.alerts) ? res.group.alerts : [];
+      const count = Number(res.group.alert_count || alerts.length || 0);
+      grp.alerts = alerts;
+      grp.alert_count = count;
+      triageState.groupAlertsCache.set((isBatch24h ? 'b24:' : 'queue:') + groupId, {
+        alertCount: count,
+        alerts,
+      });
+      return grp;
+    }
+    return grp;
   }
 
   function openAlertInspector(opts) {
@@ -2083,6 +2829,7 @@
     insp.returnView = opts.returnView || (insp.source === 'batch24h' ? 'triage-24h' : insp.source === 'history' ? 'triage-history' : 'triage');
     insp.groupId = opts.groupId || null;
     insp.search = '';
+    insp.loading = false;
     insp.selectedIds.clear();
     insp.expandedIds.clear();
     if ($('#insp-search')) $('#insp-search').value = '';
@@ -2090,10 +2837,12 @@
     if (insp.source === 'history') {
       insp.title = opts.title || 'Detail Alert Riwayat';
       insp.tenant = opts.tenant || '—';
+      insp.ipIntel = [];
       insp.alerts = (opts.alerts || []).map((a) => normalizeSubAlertRow(a, opts.tenant));
       insp.badges = opts.badges || [];
     } else {
-      const srcGroups = insp.source === 'batch24h' ? triageState.batch24h.snapshot?.groups : triageState.snapshot?.groups;
+      const isBatch24h = insp.source === 'batch24h';
+      const srcGroups = isBatch24h ? triageState.batch24h.snapshot?.groups : triageState.snapshot?.groups;
       const grp = (srcGroups || []).find((g) => g.group_id === insp.groupId);
       if (!grp) {
         B.toast({ type: 'info', title: 'Grup sudah diproses atau dihapus' });
@@ -2102,6 +2851,7 @@
       }
       insp.title = grp.incident_title || 'Security Incident';
       insp.tenant = grp.tenant_mapped || 'unassigned';
+      insp.ipIntel = Array.isArray(grp.ip_intel) ? grp.ip_intel : [];
       insp.alerts = (grp.alerts || []).map((a) => normalizeSubAlertRow(a, insp.tenant));
       const vMeta = VERDICT_META[grp.verdict] || VERDICT_META.NEEDS_REVIEW;
       insp.badges = [
@@ -2109,6 +2859,25 @@
         { text: `${grp.severity_label || 'Medium'} (Lv ${grp.max_rule_level ?? '?'})`, cls: 'sev-' + String(grp.severity_label || 'MEDIUM').toUpperCase() },
         { text: insp.tenant, cls: 'mode-reporting' },
       ];
+      if (!insp.alerts.length && (grp.alert_count || 0) > 0) {
+        insp.loading = true;
+        const reqGid = insp.groupId;
+        const reqSource = insp.source;
+        ensureGroupAlertsLoaded(reqGid, isBatch24h)
+          .then((loaded) => {
+            if (triageState.inspector.groupId !== reqGid || triageState.inspector.source !== reqSource) return;
+            insp.loading = false;
+            insp.alerts = (loaded?.alerts || []).map((a) => normalizeSubAlertRow(a, insp.tenant));
+            if (insp.alerts.length === 1) insp.expandedIds.add(insp.alerts[0].alert_id);
+            renderInspectorView();
+          })
+          .catch((err) => {
+            if (triageState.inspector.groupId !== reqGid || triageState.inspector.source !== reqSource) return;
+            insp.loading = false;
+            renderInspectorView();
+            B.toast({ type: 'error', title: 'Gagal memuat detail alert', body: err.message });
+          });
+      }
     }
 
     if (insp.alerts.length === 1) insp.expandedIds.add(insp.alerts[0].alert_id);
@@ -2120,7 +2889,8 @@
     const insp = triageState.inspector;
     if (insp.source === 'history' || !insp.groupId) return;
     if ($('#view-triage-inspector')?.hidden) return;
-    const srcGroups = insp.source === 'batch24h' ? triageState.batch24h.snapshot?.groups : triageState.snapshot?.groups;
+    const isBatch24h = insp.source === 'batch24h';
+    const srcGroups = isBatch24h ? triageState.batch24h.snapshot?.groups : triageState.snapshot?.groups;
     const grp = (srcGroups || []).find((g) => g.group_id === insp.groupId);
     if (!grp) {
       B.switchView(insp.returnView);
@@ -2128,7 +2898,31 @@
     }
     insp.title = grp.incident_title || 'Security Incident';
     insp.tenant = grp.tenant_mapped || 'unassigned';
-    insp.alerts = (grp.alerts || []).map((a) => normalizeSubAlertRow(a, insp.tenant));
+    insp.ipIntel = Array.isArray(grp.ip_intel) ? grp.ip_intel : [];
+    const rawAlerts = grp.alerts || [];
+    if (!rawAlerts.length && (grp.alert_count || 0) > 0) {
+      insp.loading = true;
+      const reqGid = insp.groupId;
+      const reqSource = insp.source;
+      renderInspectorView();
+      ensureGroupAlertsLoaded(reqGid, isBatch24h)
+        .then((loaded) => {
+          if (triageState.inspector.groupId !== reqGid || triageState.inspector.source !== reqSource) return;
+          insp.loading = false;
+          insp.alerts = (loaded?.alerts || []).map((a) => normalizeSubAlertRow(a, insp.tenant));
+          if (insp.alerts.length === 1) insp.expandedIds.add(insp.alerts[0].alert_id);
+          renderInspectorView();
+        })
+        .catch(() => {
+          if (triageState.inspector.groupId === reqGid) {
+            insp.loading = false;
+            renderInspectorView();
+          }
+        });
+      return;
+    }
+    insp.loading = false;
+    insp.alerts = rawAlerts.map((a) => normalizeSubAlertRow(a, insp.tenant));
     const validIds = new Set(insp.alerts.map((a) => a.alert_id));
     for (const id of [...insp.selectedIds]) {
       if (!validIds.has(id)) insp.selectedIds.delete(id);
@@ -2146,6 +2940,12 @@
     const badgesEl = $('#insp-badges');
     if (badgesEl) {
       badgesEl.innerHTML = insp.badges.map((b) => `<span class="chip ${B.esc(b.cls || '')}">${B.esc(b.text)}</span>`).join('');
+    }
+    const inspIntelEl = $('#insp-ip-intel');
+    if (inspIntelEl) {
+      const intelHtml = !isHistory ? renderIpIntelDossierHtml(insp.ipIntel) : '';
+      inspIntelEl.innerHTML = intelHtml;
+      inspIntelEl.hidden = !intelHtml;
     }
 
     if ($('#btn-insp-group-promote')) $('#btn-insp-group-promote').hidden = isHistory;
@@ -2194,9 +2994,11 @@
       $('#insp-select-all').checked = allChecked;
     }
     if ($('#insp-sel-count')) {
-      $('#insp-sel-count').textContent = isHistory
-        ? `${visible.length} dokumen Wazuh`
-        : (selectedVisible.length ? `${selectedVisible.length} dari ${visible.length} alert dipilih` : `${visible.length} alert (klik baris untuk detail Table / JSON)`);
+      $('#insp-sel-count').textContent = insp.loading
+        ? 'Memuat detail alert dari server…'
+        : isHistory
+          ? `${visible.length} dokumen Wazuh`
+          : (selectedVisible.length ? `${selectedVisible.length} dari ${visible.length} alert dipilih` : `${visible.length} alert (klik baris untuk detail Table / JSON)`);
     }
     if (!isHistory) {
       if ($('#btn-insp-split')) $('#btn-insp-split').disabled = !(selectedVisible.length > 0 && selectedVisible.length < insp.alerts.length);
@@ -2342,46 +3144,33 @@
   }
 
   function renderSidebarTenants() {
-    const wrap = $('#sidebar-tenant-list');
-    if (!wrap) return;
+    const sel = $('#sidebar-tenant-select');
+    if (!sel) return;
     const groups = triageState.snapshot?.groups || [];
+    const batchGroups = triageState.batch24h?.snapshot?.groups || [];
     const counts = new Map();
     for (const g of groups) {
       const slug = String(g.tenant_mapped || '').trim();
       if (!slug) continue;
       counts.set(slug, (counts.get(slug) || 0) + 1);
     }
+    const snapTenants = (triageState.snapshot?.tenants || []).map((t) => String(t || '').trim()).filter(Boolean);
+    const overviewTenants = (triageState.overview?.tenants || []).map((t) => String(t || '').trim()).filter(Boolean);
+    const batchTenants = batchGroups.map((g) => String(g.tenant_mapped || '').trim()).filter(Boolean);
+    const exTenants = (triageState.exclusions || []).map((r) => String(r.tenant || '').trim()).filter(Boolean);
     const known = getKnownTenantOptions();
-    const allTenants = [...new Set([...known, ...counts.keys()])].sort();
-    const activeTf = String(triageState.tenantFilter || '').toLowerCase();
+    const allTenants = [...new Set([...known, ...overviewTenants, ...snapTenants, ...batchTenants, ...exTenants, ...counts.keys()])]
+      .filter(Boolean)
+      .sort();
 
-    const makeBtn = (slug, label, cnt) => {
-      const isActive = slug === '' ? activeTf === '' : activeTf === slug.toLowerCase();
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'tenant-nav-item' + (isActive ? ' active' : '');
-      btn.setAttribute('role', 'listitem');
-      btn.innerHTML = `
-        <span class="tenant-nav-label">
-          <span class="tenant-dot" aria-hidden="true"></span>
-          <span>${B.esc(label)}</span>
-        </span>
-        <span class="tenant-nav-count">${cnt}</span>
-      `;
-      btn.addEventListener('click', () => {
-        triageState.tenantFilter = slug;
-        if ($('#trg-filter-tenant')) $('#trg-filter-tenant').value = slug;
-        if ($('#view-triage')?.hidden) B.switchView('triage');
-        else renderTriageView();
-      });
-      return btn;
-    };
-
-    wrap.innerHTML = '';
-    wrap.appendChild(makeBtn('', 'Semua Tenant', groups.length));
-    for (const t of allTenants) {
-      wrap.appendChild(makeBtn(t, t, counts.get(t) || 0));
-    }
+    const activeTf = String(triageState.tenantFilter || '');
+    const optionsHtml = [
+      `<option value="">Semua Tenant (${groups.length})</option>`,
+      ...allTenants.map((t) => `<option value="${B.esc(t)}">${B.esc(t)} (${counts.get(t) || 0})</option>`),
+    ].join('');
+    sel.innerHTML = optionsHtml;
+    const matched = allTenants.find((t) => t.toLowerCase() === activeTf.toLowerCase());
+    sel.value = matched || '';
   }
 
   function renderDashboardTelemetry() {
@@ -2608,16 +3397,56 @@
     triageState.drawerGroupId = groupId;
     triageState.drawerIsBatch24h = Boolean(isBatch24h);
     triageState.drawerAlertIdx = 0;
+    triageState.drawerLoading = false;
+    const groups = isBatch24h ? (triageState.batch24h.snapshot?.groups || []) : (triageState.snapshot?.groups || []);
+    const grp = groups.find((g) => g.group_id === groupId);
+    const needsLoad = Boolean(grp && (!Array.isArray(grp.alerts) || grp.alerts.length === 0) && Number(grp.alert_count || 0) > 0);
+    if (needsLoad) triageState.drawerLoading = true;
     renderTriageDrawer();
     const drawer = $('#triage-drawer');
     const backdrop = $('#triage-drawer-backdrop');
     if (backdrop) backdrop.hidden = false;
     if (drawer) drawer.hidden = false;
     $('#btn-close-drawer')?.focus();
+    if (needsLoad) {
+      ensureGroupAlertsLoaded(groupId, isBatch24h)
+        .then(() => {
+          if (triageState.drawerGroupId !== groupId || $('#triage-drawer')?.hidden) return;
+          triageState.drawerLoading = false;
+          renderTriageDrawer();
+        })
+        .catch((err) => {
+          if (triageState.drawerGroupId !== groupId || $('#triage-drawer')?.hidden) return;
+          triageState.drawerLoading = false;
+          renderTriageDrawer();
+          B.toast({ type: 'error', title: 'Gagal memuat detail log alert', body: err.message });
+        });
+    }
   }
 
   function syncDrawerIfOpen() {
-    if (!triageState.drawerGroupId || $('#triage-drawer')?.hidden) return;
+    const gid = triageState.drawerGroupId;
+    if (!gid || $('#triage-drawer')?.hidden) return;
+    const isBatch24h = Boolean(triageState.drawerIsBatch24h);
+    const groups = isBatch24h ? (triageState.batch24h.snapshot?.groups || []) : (triageState.snapshot?.groups || []);
+    const grp = groups.find((g) => g.group_id === gid);
+    if (grp && (!Array.isArray(grp.alerts) || grp.alerts.length === 0) && Number(grp.alert_count || 0) > 0 && !triageState.drawerLoading) {
+      triageState.drawerLoading = true;
+      renderTriageDrawer();
+      ensureGroupAlertsLoaded(gid, isBatch24h)
+        .then(() => {
+          if (triageState.drawerGroupId !== gid || $('#triage-drawer')?.hidden) return;
+          triageState.drawerLoading = false;
+          renderTriageDrawer();
+        })
+        .catch(() => {
+          if (triageState.drawerGroupId === gid) {
+            triageState.drawerLoading = false;
+            renderTriageDrawer();
+          }
+        });
+      return;
+    }
     renderTriageDrawer();
   }
 
@@ -2659,6 +3488,12 @@
     if ($('#drawer-reasoning')) {
       $('#drawer-reasoning').textContent = grp.ai_reasoning || 'Belum ada alasan keputusan AI Ollama.';
     }
+    const drawerIntelEl = $('#drawer-ip-intel');
+    if (drawerIntelEl) {
+      const intelHtml = renderIpIntelDossierHtml(grp.ip_intel);
+      drawerIntelEl.innerHTML = intelHtml;
+      drawerIntelEl.hidden = !intelHtml;
+    }
 
     const alerts = Array.isArray(grp.alerts) ? grp.alerts : [];
     const safeIdx = Math.min(Math.max(0, triageState.drawerAlertIdx), Math.max(0, alerts.length - 1));
@@ -2687,13 +3522,19 @@
     const httpStatus = String(raw.data?.http_status || raw.data?.status || raw.data?.http?.status_code || '');
     const ruleId = String(raw.rule?.id || (grp.rule_ids || [])[0] || '');
     if ($('#drawer-log-meta')) {
-      $('#drawer-log-meta').textContent = curAlert
-        ? `alert_id: ${curAlert.alert_id || '—'} · rule: ${ruleId || '—'} · status: ${httpStatus || '—'} · path: ${reqPath || '—'}`
-        : 'Tidak ada payload alert';
+      $('#drawer-log-meta').textContent = triageState.drawerLoading
+        ? `Memuat ${grp.alert_count || 0} detail alert…`
+        : curAlert
+          ? `alert_id: ${curAlert.alert_id || '—'} · rule: ${ruleId || '—'} · status: ${httpStatus || '—'} · path: ${reqPath || '—'}`
+          : 'Tidak ada payload alert';
     }
     if ($('#drawer-log-block')) {
-      const logContent = raw.full_log || JSON.stringify(raw, null, 2) || '—';
-      $('#drawer-log-block').innerHTML = highlightLogHtml(logContent, [srcIp, reqPath, httpStatus, ruleId]);
+      if (triageState.drawerLoading) {
+        $('#drawer-log-block').textContent = 'Memuat payload alert dari server…';
+      } else {
+        const logContent = raw.full_log || JSON.stringify(raw, null, 2) || '—';
+        $('#drawer-log-block').innerHTML = highlightLogHtml(logContent, [srcIp, reqPath, httpStatus, ruleId]);
+      }
     }
   }
 
@@ -2702,6 +3543,7 @@
       visible,
       listEl,
       emptyEl,
+      paginationEl,
       bucket,
       apiPrefix,
       isBatch24h,
@@ -2712,13 +3554,50 @@
     if (!visible.length) {
       listEl.hidden = true;
       emptyEl.hidden = false;
+      if (paginationEl) paginationEl.hidden = true;
       return;
     }
 
     listEl.hidden = false;
     emptyEl.hidden = true;
 
-    for (const g of visible) {
+    const pageSize = 25;
+    const total = visible.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(Math.max(1, Number(bucket.page || 1)), totalPages);
+    bucket.page = page;
+    const startIdx = (page - 1) * pageSize;
+    const pageItems = visible.slice(startIdx, startIdx + pageSize);
+
+    if (paginationEl) {
+      if (total <= pageSize) {
+        paginationEl.hidden = true;
+        paginationEl.innerHTML = '';
+      } else {
+        const endIdx = Math.min(total, startIdx + pageItems.length);
+        paginationEl.hidden = false;
+        paginationEl.innerHTML = `
+          <span class="triage-pagination-info">Menampilkan ${startIdx + 1}–${endIdx} dari ${total} grup</span>
+          <div class="triage-pagination-controls">
+            <button type="button" class="btn ghost btn-sm act-page-prev" ${page <= 1 ? 'disabled' : ''}>Sebelumnya</button>
+            <span class="mono">Hal ${page} / ${totalPages}</span>
+            <button type="button" class="btn ghost btn-sm act-page-next" ${page >= totalPages ? 'disabled' : ''}>Berikutnya</button>
+          </div>
+        `;
+        $('.act-page-prev', paginationEl)?.addEventListener('click', () => {
+          bucket.page = Math.max(1, page - 1);
+          onRerender();
+          listEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        });
+        $('.act-page-next', paginationEl)?.addEventListener('click', () => {
+          bucket.page = Math.min(totalPages, page + 1);
+          onRerender();
+          listEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        });
+      }
+    }
+
+    for (const g of pageItems) {
       const vMeta = VERDICT_META[g.verdict] || VERDICT_META.NEEDS_REVIEW;
       const isSelected = bucket.selectedGroupIds.has(g.group_id);
       const sevCls = 'sev-' + String(g.severity_label || 'MEDIUM').toUpperCase();
@@ -2737,6 +3616,7 @@
             <span class="chip ${sevCls}">${B.esc(g.severity_label || 'Medium')} (Lv ${B.esc(g.max_rule_level ?? '?')})</span>
             <span class="chip mode-reporting">${B.esc(g.tenant_mapped || 'unassigned')}</span>
             <span class="chip">${B.esc(g.alert_count || g.alerts?.length || 0)} alert</span>
+            ${renderIpIntelCardBadges(g.ip_intel)}
           </div>
           <div class="triage-card-time">
             <span>${B.esc(B.fmtWib(g.first_seen))} – ${B.esc(B.fmtWib(g.last_seen))}</span>
@@ -2751,12 +3631,14 @@
           <span class="approval-kv-item"><strong>Rule ID:</strong> <span class="mono">${B.esc((g.rule_ids || []).join(', ') || '—')}</span></span>
         </div>
 
+        ${renderIpIntelStripHtml(g.ip_intel)}
         <div class="approval-summary-box">${B.esc(g.ai_reasoning || '—')}</div>
 
         <div class="triage-card-actions">
           <button type="button" class="btn primary btn-sm act-trg-promote">Buat Case</button>
           <button type="button" class="btn ghost btn-sm act-trg-drawer">Quick Log</button>
-          <button type="button" class="btn ghost btn-sm act-trg-inspect">Lihat ${g.alerts?.length || 0} Alert</button>
+          <button type="button" class="btn ai btn-sm act-trg-eval">Nilai AI</button>
+          <button type="button" class="btn ghost btn-sm act-trg-inspect">Lihat ${g.alert_count || g.alerts?.length || 0} Alert</button>
           <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude">Exclude</button>
           <button type="button" class="btn danger btn-sm act-trg-dismiss">Hapus</button>
         </div>
@@ -2769,6 +3651,22 @@
 
       $('.act-trg-drawer', card)?.addEventListener('click', () => {
         openTriageDrawer(g.group_id, isBatch24h);
+      });
+
+      $('.act-trg-eval', card)?.addEventListener('click', () => {
+        const existingEval = (triageState.evaluationsData?.items || []).find((e) => e.groupId === g.group_id);
+        openEvalModal({
+          groupId: g.group_id,
+          source: isBatch24h ? 'batch24h' : 'queue',
+          tenant: g.tenant_mapped || '',
+          incidentTitle: g.incident_title || 'Security Incident',
+          aiVerdict: existingEval?.aiVerdict || g.verdict,
+          aiModel: g.ai_model || triageState.config?.ollama?.model || '',
+          aiReasoning: g.ai_reasoning || '',
+          existingVerdict: existingEval?.analystVerdict || g.verdict,
+          existingScore: existingEval?.score,
+          existingNote: existingEval?.note || '',
+        });
       });
 
       $('.trg-group-check', card)?.addEventListener('change', (e) => {
@@ -2812,6 +3710,7 @@
             method: 'POST',
             body: JSON.stringify({ groupIds: [g.group_id] }),
           });
+          mergeCachedAlerts(res.snapshot?.groups, isBatch24h);
           bucket.snapshot = res.snapshot;
           onRerender();
           B.toast({ type: 'info', title: 'Grup dihapus dari antrean (tanpa rule exclude)' });
@@ -2861,6 +3760,7 @@
       visible,
       listEl,
       emptyEl,
+      paginationEl: $('#trg-pagination'),
       bucket: triageState,
       apiPrefix: '/api/triage',
       isBatch24h: false,
@@ -2987,6 +3887,7 @@
       visible,
       listEl,
       emptyEl,
+      paginationEl: $('#b24-pagination'),
       bucket,
       apiPrefix: '/api/triage/batch24h',
       isBatch24h: true,
@@ -2994,9 +3895,63 @@
     });
   }
 
+  function applyOverview(ov) {
+    if (!ov) return;
+    triageState.overview = ov;
+    if (!triageState.snapshot) {
+      triageState.snapshot = {
+        groups: [],
+        counts: ov.counts || {},
+        tenants: ov.tenants || [],
+        workerEnabled: ov.workerEnabled,
+        aiEnabled: ov.aiEnabled,
+        workerPausedAt: ov.workerPausedAt,
+        workerStatus: ov.workerStatus || {},
+        exclusionRulesCount: ov.exclusionRulesCount || 0,
+      };
+    } else {
+      triageState.snapshot.counts = ov.counts || triageState.snapshot.counts;
+      triageState.snapshot.tenants = ov.tenants || triageState.snapshot.tenants;
+      triageState.snapshot.workerEnabled = ov.workerEnabled;
+      triageState.snapshot.aiEnabled = ov.aiEnabled;
+      triageState.snapshot.workerPausedAt = ov.workerPausedAt;
+      triageState.snapshot.workerStatus = ov.workerStatus || triageState.snapshot.workerStatus;
+      triageState.snapshot.exclusionRulesCount = ov.exclusionRulesCount;
+    }
+    if (!triageState.batch24h.snapshot) {
+      triageState.batch24h.snapshot = {
+        groups: [],
+        counts: ov.batch24hCounts || {},
+        tenants: ov.tenants || [],
+        job: {
+          running: Boolean(ov.batch24hRunning),
+          phase: ov.batch24hRunning ? 'running' : 'idle',
+          percent: 0,
+        },
+      };
+    }
+    updateSidebarBadges(triageState.snapshot);
+    if ($('#tab-triage-24h-count')) $('#tab-triage-24h-count').textContent = String(ov.batch24hCounts?.total ?? 0);
+    if ($('#tab-triage-history-count')) $('#tab-triage-history-count').textContent = String(ov.historyCount ?? 0);
+    if ($('#tab-triage-evaluations-count')) $('#tab-triage-evaluations-count').textContent = String(ov.evaluationsCount ?? 0);
+    renderSidebarTenants();
+    updateWorkerButtonsUi();
+    renderQuickBatch24hWidget();
+  }
+
+  async function fetchOverview(silent = false) {
+    try {
+      const ov = await B.apiFetch('/api/triage/overview');
+      applyOverview(ov);
+    } catch (err) {
+      if (!silent) B.toast({ type: 'error', title: 'Gagal memuat ringkasan sidebar', body: err.message });
+    }
+  }
+
   async function fetchBatch24h(silent = false) {
     try {
-      const snap = await B.apiFetch('/api/triage/batch24h');
+      const snap = await B.apiFetch('/api/triage/batch24h?compact=1');
+      mergeCachedAlerts(snap?.groups, true);
       triageState.batch24h.snapshot = snap;
       renderBatch24hView();
     } catch (err) {
@@ -3006,7 +3961,8 @@
 
   async function fetchTriageQueue(silent = false) {
     try {
-      const snap = await B.apiFetch('/api/triage/queue');
+      const snap = await B.apiFetch('/api/triage/queue?compact=1');
+      mergeCachedAlerts(snap?.groups, false);
       triageState.snapshot = snap;
       renderTriageView();
     } catch (err) {
@@ -3188,10 +4144,7 @@
     const seq = ++triageState.liveFetchSeq;
     const range = $('#live-scope-select')?.value || 'watermark';
     const params = new URLSearchParams({ range, scope: range });
-    const sizeVal = Number($('#live-size')?.value || 500);
-    if (Number.isFinite(sizeVal) && sizeVal > 0) {
-      params.set('size', String(Math.min(1000, Math.max(10, sizeVal))));
-    }
+    params.set('size', String(parseNonNegInt($('#live-size')?.value, 500)));
 
     if (range === 'custom') {
       const rawFrom = $('#live-from')?.value || '';
@@ -3368,12 +4321,14 @@
     setSseStatus('offline', 'SSE Offline');
   }
 
-  function connectSse() {
+  function connectSse(scope = 'triage') {
     closeSse();
+    triageState.sseScope = scope || 'triage';
     if (typeof EventSource === 'undefined') return;
     setSseStatus('reconnecting', 'SSE Connecting…');
     try {
-      const es = new EventSource('/api/triage/stream', { withCredentials: true });
+      const url = `/api/triage/stream?scope=${encodeURIComponent(triageState.sseScope)}&compact=1&initial=0`;
+      const es = new EventSource(url, { withCredentials: true });
       es.onopen = () => {
         triageState.sseRetryMs = 2000;
         setSseStatus('connected', 'SSE Connected');
@@ -3382,17 +4337,22 @@
         setSseStatus('reconnecting', 'SSE Reconnecting…');
         if (es.readyState === EventSource.CLOSED && !triageState.sseReconnectTimer) {
           const delay = triageState.sseRetryMs;
+          const expectedScope = triageState.sseScope;
           triageState.sseRetryMs = Math.min(10000, Math.round(delay * 2.5));
           triageState.sseReconnectTimer = setTimeout(() => {
             triageState.sseReconnectTimer = null;
-            connectSse();
+            if (triageState.sseScope && triageState.sseScope === expectedScope) {
+              connectSse(expectedScope);
+            }
           }, delay);
         }
       };
       es.addEventListener('state', (ev) => {
         try {
           const prevY = window.scrollY;
-          triageState.snapshot = JSON.parse(ev.data);
+          const nextSnap = JSON.parse(ev.data);
+          mergeCachedAlerts(nextSnap?.groups, false);
+          triageState.snapshot = nextSnap;
           renderTriageView();
           refreshInspectorIfOpen();
           if (!$('#view-triage-stats')?.hidden) fetchTriageStats(true);
@@ -3402,7 +4362,9 @@
       es.addEventListener('batch24h', (ev) => {
         try {
           const prevY = window.scrollY;
-          triageState.batch24h.snapshot = JSON.parse(ev.data);
+          const nextSnap = JSON.parse(ev.data);
+          mergeCachedAlerts(nextSnap?.groups, true);
+          triageState.batch24h.snapshot = nextSnap;
           renderBatch24hView();
           refreshInspectorIfOpen();
           requestAnimationFrame(() => window.scrollTo(0, prevY));
@@ -3433,6 +4395,26 @@
     }
   }
 
+  function syncSseForView(view) {
+    let targetScope = null;
+    if (view === 'triage') targetScope = 'triage';
+    else if (view === 'triage-24h') targetScope = 'batch24h';
+    else if (view === 'triage-inspector') {
+      if (triageState.inspector.source === 'queue') targetScope = 'triage';
+      else if (triageState.inspector.source === 'batch24h') targetScope = 'batch24h';
+    }
+
+    if (!targetScope) {
+      triageState.sseScope = null;
+      closeSse();
+      return;
+    }
+    if (triageState.sse && triageState.sseScope === targetScope && triageState.sse.readyState !== EventSource.CLOSED) {
+      return;
+    }
+    connectSse(targetScope);
+  }
+
   function bindEvents() {
     $('#tab-triage')?.addEventListener('click', () => B.switchView('triage'));
     $('#tab-triage-24h')?.addEventListener('click', () => B.switchView('triage-24h'));
@@ -3441,6 +4423,47 @@
     $('#tab-triage-exclusions')?.addEventListener('click', () => B.switchView('triage-exclusions'));
     $('#tab-triage-stats')?.addEventListener('click', () => B.switchView('triage-stats'));
     $('#btn-stats-refresh')?.addEventListener('click', () => fetchTriageStats(false));
+    $('#tab-triage-evaluations')?.addEventListener('click', () => B.switchView('triage-evaluations'));
+    $('#btn-eval-refresh')?.addEventListener('click', () => fetchEvaluations(false));
+    $('#eval-filter-model')?.addEventListener('change', () => fetchEvaluations(false));
+    $('#eval-filter-tenant')?.addEventListener('change', () => fetchEvaluations(false));
+    $('#eval-filter-status')?.addEventListener('change', () => fetchEvaluations(false));
+    let evalSearchTimer = null;
+    $('#eval-search')?.addEventListener('input', () => {
+      clearTimeout(evalSearchTimer);
+      evalSearchTimer = setTimeout(() => fetchEvaluations(true), 200);
+    });
+    $('#btn-close-eval-modal')?.addEventListener('click', closeEvalModal);
+    $('#btn-eval-modal-cancel')?.addEventListener('click', closeEvalModal);
+    $('#eval-modal')?.addEventListener('click', (e) => {
+      if (e.target === $('#eval-modal')) closeEvalModal();
+    });
+    $('#eval-modal-verdict')?.addEventListener('change', (e) => {
+      const ctx = triageState.evalModalCtx;
+      if (!ctx || !$('#eval-modal-score')) return;
+      $('#eval-modal-score').value = e.target.value === ctx.aiVerdict ? '5' : '2';
+    });
+    $('#btn-eval-modal-save')?.addEventListener('click', async () => {
+      const ctx = triageState.evalModalCtx;
+      if (!ctx) return;
+      const btn = $('#btn-eval-modal-save');
+      if (btn) btn.disabled = true;
+      try {
+        await submitEvaluation({
+          groupId: ctx.groupId,
+          source: ctx.source,
+          analystVerdict: $('#eval-modal-verdict')?.value || ctx.aiVerdict,
+          score: Number($('#eval-modal-score')?.value || 5),
+          note: ($('#eval-modal-note')?.value || '').trim(),
+          applyVerdict: Boolean($('#eval-modal-apply')?.checked),
+        });
+        closeEvalModal();
+      } catch (err) {
+        B.toast({ type: 'error', title: 'Gagal menyimpan penilaian', body: err.message });
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
 
     // Topbar Priority Actions & KPI Strip
     $('#btn-top-catchup')?.addEventListener('click', () => $('#btn-trg-resume-catchup')?.click());
@@ -3488,7 +4511,7 @@
           method: 'POST',
           body: JSON.stringify({
             range: triageState.quickB24Range || '24h',
-            size: 500,
+            size: parseNonNegInt($('#b24-size')?.value, triageState.config?.wazuh?.defaultFetchSize ?? 0),
             tenantFilter: triageState.tenantFilter || '',
           }),
         });
@@ -3524,6 +4547,29 @@
         workspace: B.getActiveWorkspace(),
         resetWatermark: false,
         isBatch24h: triageState.drawerIsBatch24h,
+      });
+    });
+    $('#btn-drawer-eval')?.addEventListener('click', () => {
+      const gid = triageState.drawerGroupId;
+      if (!gid) return;
+      const isB24 = triageState.drawerIsBatch24h;
+      const groups = isB24
+        ? (triageState.batch24h.snapshot?.groups || [])
+        : (triageState.snapshot?.groups || []);
+      const grp = groups.find((g) => g.group_id === gid);
+      if (!grp) return;
+      const existingEval = (triageState.evaluationsData?.items || []).find((e) => e.groupId === grp.group_id);
+      openEvalModal({
+        groupId: grp.group_id,
+        source: isB24 ? 'batch24h' : 'queue',
+        tenant: grp.tenant_mapped || '',
+        incidentTitle: grp.incident_title || 'Security Incident',
+        aiVerdict: existingEval?.aiVerdict || grp.verdict,
+        aiModel: grp.ai_model || triageState.config?.ollama?.model || '',
+        aiReasoning: grp.ai_reasoning || '',
+        existingVerdict: existingEval?.analystVerdict || grp.verdict,
+        existingScore: existingEval?.score,
+        existingNote: existingEval?.note || '',
       });
     });
     $('#btn-drawer-exclude')?.addEventListener('click', () => {
@@ -3579,11 +4625,24 @@
       }
     });
 
+    $('#btn-save-all-settings')?.addEventListener('click', saveAllSettings);
+    $('#view-settings')?.addEventListener('input', (e) => {
+      if (e.target && e.target.closest('input, textarea, select')) setSettingsDirty(true);
+    });
+    $('#view-settings')?.addEventListener('change', (e) => {
+      if (e.target && e.target.closest('input, textarea, select')) setSettingsDirty(true);
+    });
     $('#set-mode-wazuh')?.addEventListener('click', () => switchSettingsSubTab('wazuh'));
     $('#set-mode-ollama')?.addEventListener('click', () => switchSettingsSubTab('ollama'));
     $('#set-mode-diptera')?.addEventListener('click', () => switchSettingsSubTab('diptera'));
+    $('#set-mode-ipintel')?.addEventListener('click', () => switchSettingsSubTab('ipintel'));
     $('#btn-save-diptera-cfg')?.addEventListener('click', saveDipteraConfig);
     $('#btn-close-diptera-cfg')?.addEventListener('click', () => B.switchView('triage'));
+    $('#trg-ipintel-mode')?.addEventListener('change', (e) => syncIpIntelModeUi(e.target.value));
+    $('#btn-test-ipintel')?.addEventListener('click', testIpIntel);
+    $('#btn-enrich-ipintel')?.addEventListener('click', (e) => enrichIpIntelQueue(e.currentTarget));
+    $('#btn-save-ipintel-cfg')?.addEventListener('click', saveIpIntelConfig);
+    $('#btn-close-ipintel-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#trg-sev-preset')?.addEventListener('change', (e) => {
       const val = e.target.value;
       if (val === 'medium_critical') {
@@ -3595,6 +4654,12 @@
       }
     });
     $('#btn-test-wazuh')?.addEventListener('click', testWazuh);
+    $('#btn-resolve-tenants-wazuh')?.addEventListener('click', (e) => {
+      handleResolveTenants(e.currentTarget, $('#trg-wazuh-test-msg'));
+    });
+    $('#btn-resolve-tenants')?.addEventListener('click', (e) => {
+      handleResolveTenants(e.currentTarget, $('#trg-resolve-tenants-msg'));
+    });
     $('#btn-save-wazuh-cfg')?.addEventListener('click', saveWazuhConfig);
     $('#btn-close-wazuh-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#btn-test-ollama')?.addEventListener('click', testOllama);
@@ -3616,7 +4681,8 @@
     });
     $('#btn-reset-prompt')?.addEventListener('click', () => {
       if ($('#trg-system-prompt')) {
-        $('#trg-system-prompt').value = 'Anda adalah Analis SOC L1 senior yang bertugas melakukan pre-triage alert Wazuh (severity Medium hingga Critical, level >= 7) secara micro-batch untuk SATU tenant tertentu.\nAnalisis konteks log secara mendalam (URL/URI, payload, HTTP status, User-Agent, source IP, dan sampel full_log) — JANGAN hanya bergantung pada rule.id atau rule.description.\n\nSkala Severity Wazuh Resmi (WAJIB dipatuhi dalam reasoning):\n- Level 0–6: Low\n- Level 7–11: Medium (contoh: Rule Level 10 adalah Medium, BUKAN High atau Critical)\n- Level 12–14: High\n- Level 15+: Critical\n\nAturan Klasifikasi:\n1. TRUE_POSITIVE: Indikasi kuat eksploitasi CVE, serangan aktif, brute-force berhasil, web scanning ke file sensitif (/.env, /.git, /phpmyadmin, shell), SQLi, XSS, atau C2.\n2. NEEDS_REVIEW: Aktivitas anomali mencurigakan yang butuh verifikasi konteks (misal: vulnerability scanner tanpa eksploitasi berhasil, perubahan konfigurasi sistem, atau lonjakan error 500 tidak wajar).\n3. FALSE_POSITIVE: Trafik pengguna normal/legit yang memicu rule sensitif (misal: error 400/404 pada endpoint aplikasi valid seperti /login.php, /api/v1/items, kesalahan input user biasa, atau crawler/healthcheck internal).\n\nAturan Pengelompokan:\n- Pisahkan pengelompokan (group_key) antara trafik legit dan aktivitas serangan meskipun memiliki rule.id Wazuh yang sama.\n- Gabungkan kandidat yang merupakan kampanye serangan yang sama ke dalam satu insiden walaupun menyasar beberapa agent berbeda di dalam tenant ini.\nKeluarkan output HANYA dalam format JSON valid sesuai skema yang diminta.';
+        $('#trg-system-prompt').value = 'Anda adalah Analis SOC L1 Senior yang melakukan pre-triage dan korelasi insiden alert Wazuh (level >= 7) secara micro-batch untuk SATU tenant.\nAnalisis bukti nyata pada log (URI/path, payload, HTTP status, ukuran respons/bytes, User-Agent, source IP, target host, rule.groups, decoder, location, dan full_log). DILARANG hanya menyalin atau percaya mentah-mentah pada rule.id atau rule.description.\n\n=== SKALA SEVERITY WAZUH RESMI (WAJIB DIPATUHI) ===\n- Level 0–6  : Low\n- Level 7–11 : Medium (contoh: Level 10 adalah Medium, BUKAN High/Critical)\n- Level 12–14: High\n- Level 15+  : Critical\n\n=== MATRIKS KLASIFIKASI (INTENT × OUTCOME) ===\n1. TRUE_POSITIVE:\n   - Serangan/eksploitasi aktif atau berhasil: SQLi, XSS, RCE, LFI/RFI, webshell upload, brute-force berhasil, akses sukses (HTTP 200/302) ke file sensitif (/.env, /.git, /heapdump, /.aws/credentials), atau IP sumber berstatus Malicious / `critical_outcome: true` pada IP Intel lokal.\n   - Serangan otomatis yang jelas berniat jahat meskipun gagal (HTTP 400/403/404): probing celah CVE spesifik (misal: /xmlrpc.php dengan Python-xmlrpc, /admin/tool/installaddon, /spaces/viewdefaultdecorator.action, action=wdpsso_step1, path judol/backdoor).\n   *Catatan dampak:* Jika semua respons 404/403, tetap klasifikasikan TRUE_POSITIVE namun jelaskan di reasoning bahwa serangan GAGAL / Low Impact (Reconnaissance).\n\n2. NEEDS_REVIEW:\n   - Anomali yang ambigu atau berpotensi mengganggu operasional: lonjakan HTTP 500/503 saat pemindaian (perlu verifikasi apakah blokir WAF, PHP-FPM overload, atau unhandled exception yang membocorkan stack trace).\n   - Perubahan file/konfigurasi sistem (FIM/syscheck), anomali kesehatan/flooding agent seperti `agent_flooding` / agent buffer 90%–100% / event queue overflow, atau aktivitas login/SSH tidak biasa dari IP internal/tidak dikenal yang butuh konfirmasi tim sysadmin.\n   - Pemindaian umum tanpa payload eksploitasi yang jelas dan tidak dapat dipastikan apakah scanner internal atau eksternal.\n\n3. FALSE_POSITIVE:\n   - Trafik web legit yang memicu rule sensitif: error 400/404/422 pada endpoint aplikasi valid (misal: /login, /api/*, /mhs/*, /krs/*), kesalahan input user, atau crawler sah (Googlebot terverifikasi, healthcheck internal).\n   - Noise bawaan OS/Container (Host-based): Wazuh rootcheck pada mount point virtual container (seperti /dev/.lxc/proc/*, /dev/.udev/*), log AppArmor rutin (ubuntu_pro_esm_cache), atau perubahan file temporary/cache aplikasi yang normal.\n\n=== ATURAN ANALISA & PENGELOMPOKAN INSIDEN ===\n- Cek konsistensi ukuran respons (`response_bytes`): HTTP 500/503 dengan ukuran bytes yang hampir identik di banyak path acak menandakan halaman error/WAF kustom, bukan kebocoran data.\n- JANGAN sekadar mengelompokkan rule_id yang sama: korelasikan beberapa kandidat yang merupakan tahapan atau gejala dari SATU kejadian/insiden ke `group_key` yang SAMA (contoh: `agent_flooding` Rule 202 buffer 90% dan Rule 203 queue overflow pada host yang sama -> satukan menjadi 1 insiden `NEEDS_REVIEW`; atau probing -> exploit -> brute-force dari IP/kampanye yang sama atau subnet `/24`/ASN yang sama pada IP Intel lokal -> satukan ke 1 `group_key`).\n- Pisahkan `group_key` antara trafik legit dan aktivitas serangan meskipun memiliki `rule.id` yang sama.\n- Gabungkan aktivitas dari kampanye/IP penyerang yang sama ke dalam satu insiden walaupun menyasar beberapa agent berbeda di dalam tenant ini.\n- DILARANG mengatribusikan ke kelompok APT/negara tertentu tanpa bukti eksplisit di log.\n- Setiap reasoning WAJIB menyebut bukti konkret dari log (IP, path/file, HTTP status, bytes, host/agent, rule group, atau User-Agent).\n\nKeluarkan output HANYA dalam format JSON valid sesuai skema yang diminta.';
+        setSettingsDirty(true);
       }
     });
 
@@ -3633,14 +4699,61 @@
       }
     });
 
+    $('#trg-poll-size')?.addEventListener('input', () => {
+      triageState.pollSizeTouched = true;
+    });
+    $('#b24-size')?.addEventListener('input', () => {
+      triageState.b24SizeTouched = true;
+    });
+
+    const cancelActiveTriagePoll = async () => {
+      const topBtn = $('#btn-triage-cancel');
+      const progBtn = $('#btn-trg-progress-cancel');
+      for (const b of [topBtn, progBtn]) {
+        if (b) {
+          b.disabled = true;
+          b.textContent = 'Membatalkan…';
+        }
+      }
+      try {
+        const res = await B.apiFetch('/api/triage/worker', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'cancel' }),
+        });
+        if (res.snapshot) {
+          mergeCachedAlerts(res.snapshot.groups, false);
+          triageState.snapshot = res.snapshot;
+        }
+        renderTriageView();
+        B.toast({
+          type: 'info',
+          title: 'AI Triage dibatalkan',
+          body: res.wasRunning
+            ? 'Proses penarikan dan analisis AI yang sedang berjalan dihentikan.'
+            : 'Tidak ada proses AI Triage aktif yang berjalan.',
+        });
+      } catch (err) {
+        B.toast({ type: 'error', title: 'Gagal membatalkan AI Triage', body: err.message });
+      } finally {
+        for (const b of [topBtn, progBtn]) {
+          if (b) {
+            b.disabled = false;
+            b.textContent = 'Batalkan';
+          }
+        }
+        updateWorkerButtonsUi();
+      }
+    };
+    $('#btn-triage-cancel')?.addEventListener('click', cancelActiveTriagePoll);
+    $('#btn-trg-progress-cancel')?.addEventListener('click', cancelActiveTriagePoll);
+
     $('#btn-triage-poll-now')?.addEventListener('click', async () => {
       const btn = $('#btn-triage-poll-now');
       const progBox = $('#trg-poll-progress');
       const progMsg = $('#trg-poll-progress-msg');
       const range = $('#trg-poll-range')?.value || '1h';
       const pollBody = { action: 'poll_now', range };
-      const sizeVal = Number($('#trg-poll-size')?.value || 200);
-      if (Number.isFinite(sizeVal) && sizeVal > 0) pollBody.size = Math.min(1000, Math.max(1, sizeVal));
+      pollBody.size = parseNonNegInt($('#trg-poll-size')?.value, triageState.config?.wazuh?.defaultFetchSize ?? 0);
 
       if (range === 'custom') {
         const rawFrom = $('#trg-poll-from')?.value || '';
@@ -3654,6 +4767,7 @@
       }
 
       if (btn) btn.disabled = true;
+      updateWorkerButtonsUi();
       if (progBox) progBox.hidden = false;
       if (progMsg) progMsg.textContent = `Menarik & menganalisis alert (${range})…`;
       try {
@@ -3663,8 +4777,18 @@
         });
         if (res.skipped) {
           B.toast({ type: 'info', title: 'Wazuh URL belum diatur', body: 'Isi konfigurasi Wazuh Indexer di Pengaturan → Wazuh Indexer.' });
+        } else if (res.aborted || res.cancelled) {
+          if (res.snapshot) {
+            mergeCachedAlerts(res.snapshot.groups, false);
+            triageState.snapshot = res.snapshot;
+          }
+          renderTriageView();
+          B.toast({ type: 'info', title: 'AI Triage dibatalkan' });
         } else {
-          if (res.snapshot) triageState.snapshot = res.snapshot;
+          if (res.snapshot) {
+            mergeCachedAlerts(res.snapshot.groups, false);
+            triageState.snapshot = res.snapshot;
+          }
           renderTriageView();
           B.toast({
             type: 'success',
@@ -3733,21 +4857,29 @@
 
     const handleResumeCatchUp = async (clickedBtn) => {
       if (clickedBtn) clickedBtn.disabled = true;
+      updateWorkerButtonsUi();
       try {
         const res = await B.apiFetch('/api/triage/worker', {
           method: 'POST',
           body: JSON.stringify({ action: 'resume_catch_up' }),
         });
         if (res.config) triageState.config = res.config;
-        if (res.snapshot) triageState.snapshot = res.snapshot;
+        if (res.snapshot) {
+          mergeCachedAlerts(res.snapshot.groups, false);
+          triageState.snapshot = res.snapshot;
+        }
         renderTriageView();
-        B.toast({
-          type: 'success',
-          title: 'Polling Wazuh aktif & catch-up selesai',
-          body: res.skipped
-            ? res.reason
-            : `Ditarik ${res.fetchedCount || 0} alert (${res.pages || 0} halaman) · Excluded ${res.excludedCount || 0} · Diproses ${res.analyzedCount || 0}`,
-        });
+        if (res.aborted || res.cancelled) {
+          B.toast({ type: 'info', title: 'Catch-up AI Triage dibatalkan' });
+        } else {
+          B.toast({
+            type: 'success',
+            title: 'Polling Wazuh aktif & catch-up selesai',
+            body: res.skipped
+              ? res.reason
+              : `Ditarik ${res.fetchedCount || 0} alert (${res.pages || 0} halaman) · Excluded ${res.excludedCount || 0} · Diproses ${res.analyzedCount || 0}`,
+          });
+        }
       } catch (err) {
         B.toast({ type: 'error', title: 'Gagal melakukan catch-up gap', body: err.message });
       } finally {
@@ -3769,6 +4901,7 @@
 
     const handleReanalyzeAi = async (source, clickedBtn) => {
       if (clickedBtn) clickedBtn.disabled = true;
+      updateWorkerButtonsUi();
       try {
         const res = await B.apiFetch('/api/triage/worker', {
           method: 'POST',
@@ -3776,17 +4909,27 @@
         });
         if (res.config) triageState.config = res.config;
         if (source === 'batch24h') {
-          if (res.snapshot) triageState.batch24h.snapshot = res.snapshot;
+          if (res.snapshot) {
+            mergeCachedAlerts(res.snapshot.groups, true);
+            triageState.batch24h.snapshot = res.snapshot;
+          }
           renderBatch24hView();
         } else {
-          if (res.snapshot) triageState.snapshot = res.snapshot;
+          if (res.snapshot) {
+            mergeCachedAlerts(res.snapshot.groups, false);
+            triageState.snapshot = res.snapshot;
+          }
           renderTriageView();
         }
-        B.toast({
-          type: 'success',
-          title: 'Analisis ulang AI selesai',
-          body: `${res.reanalyzedGroups || 0} grup (${res.analyzedAlerts || 0} alert) dianalisis ulang dengan Ollama.`,
-        });
+        if (res.aborted || res.cancelled) {
+          B.toast({ type: 'info', title: 'Analisis ulang AI dibatalkan' });
+        } else {
+          B.toast({
+            type: 'success',
+            title: 'Analisis ulang AI selesai',
+            body: `${res.reanalyzedGroups || 0} grup (${res.analyzedAlerts || 0} alert) dianalisis ulang dengan Ollama.`,
+          });
+        }
       } catch (err) {
         B.toast({ type: 'error', title: 'Gagal analisis ulang AI', body: err.message });
       } finally {
@@ -3877,16 +5020,47 @@
     document.querySelectorAll('.trg-verdict-btn[data-verdict]').forEach((btn) => {
       btn.addEventListener('click', () => {
         triageState.verdictFilter = btn.dataset.verdict || 'TRUE_POSITIVE';
+        triageState.page = 1;
         renderTriageView();
       });
     });
 
+    $('#sidebar-tenant-select')?.addEventListener('change', (e) => {
+      const slug = e.target.value || '';
+      triageState.tenantFilter = slug;
+      triageState.page = 1;
+      if ($('#trg-filter-tenant')) $('#trg-filter-tenant').value = slug;
+      if (!$('#view-triage-24h')?.hidden) {
+        triageState.batch24h.tenantFilter = slug;
+        triageState.batch24h.page = 1;
+        if ($('#b24-filter-tenant')) $('#b24-filter-tenant').value = slug;
+        renderBatch24hView();
+      } else if (!$('#view-live-feed')?.hidden) {
+        if ($('#live-filter-tenant')) $('#live-filter-tenant').value = slug;
+        renderLiveFeed();
+      } else if (!$('#view-triage-history')?.hidden) {
+        if ($('#trghist-filter-tenant')) $('#trghist-filter-tenant').value = slug;
+        fetchTriageHistory(true);
+      } else if (!$('#view-triage-exclusions')?.hidden) {
+        triageState.exFilterTenant = slug || 'all';
+        if ($('#ex-filter-tenant')) $('#ex-filter-tenant').value = slug || 'all';
+        renderExclusionsPage();
+      } else if ($('#view-triage')?.hidden) {
+        B.switchView('triage');
+      } else {
+        renderTriageView();
+      }
+    });
+
     $('#trg-filter-tenant')?.addEventListener('change', (e) => {
       triageState.tenantFilter = e.target.value;
+      triageState.page = 1;
+      if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = e.target.value;
       renderTriageView();
     });
     $('#trg-search')?.addEventListener('input', (e) => {
       triageState.search = e.target.value;
+      triageState.page = 1;
       renderTriageView();
     });
 
@@ -3897,6 +5071,7 @@
           body: JSON.stringify({ groupIds: [...triageState.selectedGroupIds] }),
         });
         triageState.selectedGroupIds.clear();
+        mergeCachedAlerts(res.snapshot?.groups, false);
         triageState.snapshot = res.snapshot;
         renderTriageView();
         B.toast({ type: 'success', title: 'Grup berhasil digabungkan dalam 1 tenant' });
@@ -3920,9 +5095,12 @@
 
     $('#btn-b24-run')?.addEventListener('click', async () => {
       const range = $('#b24-range')?.value || '24h';
-      const sizeVal = Number($('#b24-size')?.value || 500);
       const tenantFilter = ($('#b24-target-tenant')?.value || '').trim();
-      const body = { range, size: Math.min(1000, Math.max(10, Number.isFinite(sizeVal) ? sizeVal : 500)), tenantFilter };
+      const body = {
+        range,
+        size: parseNonNegInt($('#b24-size')?.value, triageState.config?.wazuh?.defaultFetchSize ?? 0),
+        tenantFilter,
+      };
 
       if (range === 'custom') {
         const rawFrom = $('#b24-from')?.value || '';
@@ -3991,15 +5169,18 @@
     document.querySelectorAll('.b24-verdict-btn[data-verdict]').forEach((btn) => {
       btn.addEventListener('click', () => {
         triageState.batch24h.verdictFilter = btn.dataset.verdict || 'TRUE_POSITIVE';
+        triageState.batch24h.page = 1;
         renderBatch24hView();
       });
     });
     $('#b24-filter-tenant')?.addEventListener('change', (e) => {
       triageState.batch24h.tenantFilter = e.target.value;
+      triageState.batch24h.page = 1;
       renderBatch24hView();
     });
     $('#b24-search')?.addEventListener('input', (e) => {
       triageState.batch24h.search = e.target.value;
+      triageState.batch24h.page = 1;
       renderBatch24hView();
     });
     $('#btn-b24-merge')?.addEventListener('click', async () => {
@@ -4009,6 +5190,7 @@
           body: JSON.stringify({ groupIds: [...triageState.batch24h.selectedGroupIds] }),
         });
         triageState.batch24h.selectedGroupIds.clear();
+        mergeCachedAlerts(res.snapshot?.groups, true);
         triageState.batch24h.snapshot = res.snapshot;
         renderBatch24hView();
         B.toast({ type: 'success', title: 'Grup 24 jam berhasil digabungkan dalam 1 tenant' });
@@ -4358,11 +5540,14 @@
     });
   }
 
-  B.onViewChange((view) => {
+  function loadViewData(view) {
     stopLiveRefresh();
+    syncSseForView(view);
     if (view === 'triage') {
+      if (!triageState.config) loadTriageConfig();
       fetchTriageQueue(false);
     } else if (view === 'triage-24h') {
+      if (!triageState.config) loadTriageConfig();
       fetchBatch24h(false);
     } else if (view === 'live-feed') {
       renderLiveFeed();
@@ -4373,32 +5558,41 @@
     } else if (view === 'triage-history') {
       fetchTriageHistory(false);
     } else if (view === 'triage-exclusions') {
+      if (!triageState.config) loadTriageConfig();
       fetchExclusionRules(false);
     } else if (view === 'triage-stats') {
       fetchTriageStats(false);
+    } else if (view === 'triage-evaluations') {
+      fetchEvaluations(false);
     } else if (view === 'triage-inspector') {
       renderInspectorView();
     } else if (view === 'settings') {
-      loadTriageConfig();
+      if (!triageState.settingsDirty) loadTriageConfig();
     }
+  }
+
+  B.onViewChange((view) => {
+    if (!triageState.authInitialized) return;
+    loadViewData(view);
   });
 
   B.onAuthReady(() => {
-    loadTriageConfig();
-    fetchTriageQueue(true);
-    fetchBatch24h(true);
-    fetchTriageHistory(true);
-    fetchTriageStats(true);
-    connectSse();
+    triageState.authInitialized = true;
+    fetchOverview(true);
+    loadViewData(B.getView ? B.getView() : 'triage');
   });
 
   B.onLogout(() => {
+    triageState.authInitialized = false;
+    triageState.sseScope = null;
+    triageState.groupAlertsCache.clear();
     stopLiveRefresh();
     stopBatch24hProgressTimer();
     closeSse();
     closeTriageDrawer();
     closeRawJsonModal();
     closeExcludePreviewModal();
+    closeEvalModal();
   });
 
   bindEvents();

@@ -53,12 +53,17 @@ struct DismissInput {
 
 pub async fn snapshot(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let qmap = parse_query_map(&request);
+    let compact = matches!(qmap.get("compact").map(String::as_str), Some("1" | "true"));
     let filters = QueueFilters {
         verdict: qmap.get("verdict").cloned().unwrap_or_default(),
         tenant: qmap.get("tenant").cloned().unwrap_or_default(),
         q: qmap.get("q").cloned().unwrap_or_default(),
     };
-    json_ok(engine.get_batch24h_snapshot(filters).await)
+    if compact {
+        json_ok(engine.get_batch24h_snapshot_compact(filters).await)
+    } else {
+        json_ok(engine.get_batch24h_snapshot(filters).await)
+    }
 }
 
 pub async fn run(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {

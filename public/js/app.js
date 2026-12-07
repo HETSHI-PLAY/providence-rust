@@ -72,8 +72,28 @@
     setTimeout(() => el.remove(), opts.actionLabel ? 6500 : 5500);
   }
 
+  const VIEW_PATH_MAP = {
+    triage: '/triage',
+    'triage-24h': '/batch-24h',
+    'live-feed': '/live',
+    'triage-history': '/history',
+    'triage-exclusions': '/exclusions',
+    'triage-stats': '/stats',
+    'triage-evaluations': '/evaluations',
+    settings: '/settings',
+  };
+
+  function viewFromPathname(pathname) {
+    const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
+    if (clean === '/' || clean === '/index.html') return 'triage';
+    for (const [viewKey, path] of Object.entries(VIEW_PATH_MAP)) {
+      if (clean === path) return viewKey;
+    }
+    return 'triage';
+  }
+
   let state = {
-    view: 'triage',
+    view: viewFromPathname(window.location.pathname),
     authEnabled: Boolean(CONFIG.authEnabled),
     currentUser: null,
     appStarted: false,
@@ -84,6 +104,7 @@
     handoffChunks: [],
     handoffToken: '',
     handoffEndpoint: '',
+    handoffIntelSummary: '',
     handoffTtlTimer: null,
     activeHandoffChunkIdx: 0,
     dipteraUrl: String(CONFIG.dipteraUrl || '').trim().replace(/\/+$/, ''),
@@ -96,6 +117,7 @@
     'live-feed': { sel: '#live-search', placeholder: 'Cari Rule ID, path, IP, full_log…' },
     'triage-history': { sel: '#trghist-search', placeholder: 'Cari Alert ID, Case ID, Tenant…' },
     'triage-exclusions': { sel: '#ex-search', placeholder: 'Cari pola exclude, tenant, keterangan…' },
+    'triage-evaluations': { sel: '#eval-search', placeholder: 'Cari penilaian, model, insiden, catatan…' },
     'triage-inspector': { sel: '#insp-search', placeholder: 'Filter alert di grup ini…' },
   };
 
@@ -106,6 +128,7 @@
   async function apiFetch(path, opts = {}) {
     const res = await fetch(path, {
       credentials: 'same-origin',
+      cache: 'no-store',
       ...opts,
       headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
     });
@@ -196,12 +219,14 @@
       if (openFromSettingsBtn) openFromSettingsBtn.hidden = false;
       if (umTabUsers) umTabUsers.hidden = u.role !== 'admin';
       if (navUsersBtn) navUsersBtn.hidden = u.role !== 'admin';
+      if ($('#sidebar-session-meta')) $('#sidebar-session-meta').hidden = true;
       if ($('#sidebar-session-label')) $('#sidebar-session-label').textContent = `providence_session · @${u.username}`;
     } else {
       if (userBar) userBar.hidden = true;
       if (openFromSettingsBtn) openFromSettingsBtn.hidden = true;
       if (umTabUsers) umTabUsers.hidden = true;
       if (navUsersBtn) navUsersBtn.hidden = true;
+      if ($('#sidebar-session-meta')) $('#sidebar-session-meta').hidden = false;
       if ($('#sidebar-session-label')) {
         $('#sidebar-session-label').textContent = state.authEnabled ? 'providence_session' : 'open_mode (no auth)';
       }
@@ -547,13 +572,26 @@
     else if (state.view === 'triage-history') heading.textContent = 'Audit Case Triage';
     else if (state.view === 'triage-exclusions') heading.textContent = 'Daftar Exclusion Rules';
     else if (state.view === 'triage-stats') heading.textContent = 'Statistik AI Triage';
+    else if (state.view === 'triage-evaluations') heading.textContent = 'Penilaian Akurasi AI';
     else if (state.view === 'triage-inspector') heading.textContent = 'Inspector Alert (Wazuh View)';
     else if (state.view === 'settings') heading.textContent = 'Pengaturan';
   }
 
-  function switchView(view) {
-    const allowed = ['triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-stats', 'triage-inspector', 'settings'];
+  function switchView(view, opts = {}) {
+    const allowed = ['triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
     state.view = allowed.includes(view) ? view : 'triage';
+
+    const targetPath = VIEW_PATH_MAP[state.view];
+    if (!opts.skipHistory && targetPath && window.history && typeof window.history.pushState === 'function') {
+      const currentClean = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+      if (opts.replaceHistory) {
+        if (currentClean !== targetPath) {
+          window.history.replaceState({ view: state.view }, '', targetPath);
+        }
+      } else if (currentClean !== targetPath) {
+        window.history.pushState({ view: state.view }, '', targetPath);
+      }
+    }
 
     const isTriage = state.view === 'triage';
     const isTriage24h = state.view === 'triage-24h';
@@ -561,6 +599,7 @@
     const isTrgHist = state.view === 'triage-history';
     const isTrgEx = state.view === 'triage-exclusions';
     const isTrgStats = state.view === 'triage-stats';
+    const isTrgEval = state.view === 'triage-evaluations';
     const isTrgInsp = state.view === 'triage-inspector';
     const isSettings = state.view === 'settings';
 
@@ -570,6 +609,7 @@
     if ($('#view-triage-history')) $('#view-triage-history').hidden = !isTrgHist;
     if ($('#view-triage-exclusions')) $('#view-triage-exclusions').hidden = !isTrgEx;
     if ($('#view-triage-stats')) $('#view-triage-stats').hidden = !isTrgStats;
+    if ($('#view-triage-evaluations')) $('#view-triage-evaluations').hidden = !isTrgEval;
     if ($('#view-triage-inspector')) $('#view-triage-inspector').hidden = !isTrgInsp;
     if ($('#view-settings')) $('#view-settings').hidden = !isSettings;
 
@@ -579,6 +619,7 @@
     syncSidebarItemState($('#tab-triage-history'), isTrgHist);
     syncSidebarItemState($('#tab-triage-exclusions'), isTrgEx);
     syncSidebarItemState($('#tab-triage-stats'), isTrgStats);
+    syncSidebarItemState($('#tab-triage-evaluations'), isTrgEval);
     syncSidebarItemState($('#tab-settings'), isSettings);
 
     if (isMobileViewport()) setSidebarOpen(false);
@@ -623,7 +664,7 @@
     }
   }
 
-  function openHandoffModal({ tenant, chunks, incidentTitle, workspace, dipteraTargetUrl, handoffToken, handoffEndpoint }) {
+  function openHandoffModal({ tenant, chunks, incidentTitle, workspace, dipteraTargetUrl, handoffToken, handoffEndpoint, ipIntelSummary }) {
     const modal = $('#handoff-modal');
     if (!modal) return;
     stopHandoffTtlTimer();
@@ -633,6 +674,7 @@
     state.handoffChunks = listChunks.map((ch) => (ch.length === 1 ? JSON.stringify(ch[0], null, 2) : JSON.stringify(ch, null, 2)));
     state.handoffToken = String(handoffToken || '');
     state.handoffEndpoint = String(handoffEndpoint || '');
+    state.handoffIntelSummary = String(ipIntelSummary || '').trim();
     state.activeHandoffChunkIdx = 0;
 
     if ($('#handoff-modal-meta')) {
@@ -692,6 +734,18 @@
       }
     }
 
+    const intelWrap = $('#handoff-intel-wrap');
+    const intelPre = $('#handoff-intel-preview');
+    if (intelWrap && intelPre) {
+      if (state.handoffIntelSummary) {
+        intelWrap.hidden = false;
+        intelPre.textContent = state.handoffIntelSummary;
+      } else {
+        intelWrap.hidden = true;
+        intelPre.textContent = '';
+      }
+    }
+
     const chunksWrap = $('#handoff-chunks-wrap');
     const chunksList = $('#handoff-chunks-list');
     if (chunksWrap && chunksList) {
@@ -731,7 +785,7 @@
     state.lastFocusHandoff = null;
   }
 
-  function openDipteraHandoff({ tenant, chunks, incidentTitle, workspace, handoffToken } = {}) {
+  function openDipteraHandoff({ tenant, chunks, incidentTitle, workspace, handoffToken, ipIntelSummary } = {}) {
     const listChunks = Array.isArray(chunks) ? chunks : [];
     const targetWs = workspace === 'soc' ? 'soc' : (workspace === 'asoc' ? 'asoc' : state.defaultWorkspace);
     const pubBase = String(CONFIG.publicUrl || window.location.origin).trim().replace(/\/+$/, '');
@@ -752,6 +806,7 @@
       dipteraTargetUrl,
       handoffToken,
       handoffEndpoint,
+      ipIntelSummary,
     });
 
     return {
@@ -771,6 +826,7 @@
     fmtWib,
     esc,
     switchView,
+    getView: () => state.view,
     setDipteraConfig,
     previewNextCardMeta: (tenant, ws) => ({
       workspace: ws === 'soc' ? 'soc' : (ws === 'asoc' ? 'asoc' : state.defaultWorkspace),
@@ -850,6 +906,11 @@
     $('#btn-handoff-copy-url')?.addEventListener('click', () => {
       copyText(state.handoffEndpoint || '', 'URL Handoff Diptera');
     });
+    $('#btn-handoff-copy-intel')?.addEventListener('click', () => {
+      if (state.handoffIntelSummary) {
+        copyText(state.handoffIntelSummary, 'Ringkasan IP Intel (Markdown)');
+      }
+    });
 
     const gsInput = $('#global-search');
     if (gsInput) {
@@ -871,6 +932,11 @@
         });
       }
     }
+
+    window.addEventListener('popstate', (e) => {
+      const nextView = (e.state && e.state.view) || viewFromPathname(window.location.pathname);
+      switchView(nextView, { skipHistory: true });
+    });
 
     document.addEventListener('keydown', (e) => {
       const authVisible = $('#auth-screen') && !$('#auth-screen').hidden;
@@ -941,7 +1007,7 @@
     if (!state.appStarted) {
       state.appStarted = true;
       updateDipteraLink();
-      switchView(state.view);
+      switchView(state.view, { replaceHistory: true });
     }
     for (const fn of bridgeAuthListeners) { try { fn(state.currentUser); } catch {} }
   }

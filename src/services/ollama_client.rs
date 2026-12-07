@@ -17,7 +17,7 @@ use crate::services::exclusions::{
 };
 use crate::services::triage::models::{
     AiTriageItem, AlertWrapper, AppError, CandidateBucket, DEFAULT_SYSTEM_PROMPT, ExclusionRule,
-    OllamaConfig, VALID_VERDICTS, now_ms,
+    IpIntelSummary, OllamaConfig, VALID_VERDICTS, now_ms,
 };
 use crate::services::wazuh_client::request_json;
 
@@ -259,6 +259,12 @@ impl OllamaBatchError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MicroBatchOptions {
+    pub depth: usize,
+    pub max_prompt_ips: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct OllamaClient {
     lock: Mutex<()>,
@@ -325,12 +331,15 @@ impl OllamaClient {
         candidates: &[CandidateBucket],
         existing_group_keys: &[String],
         use_json_mode: bool,
+        max_prompt_ips: usize,
     ) -> Result<HashMap<String, AiTriageItem>, OllamaBatchError> {
         let base_url = o.base_url.trim().trim_end_matches('/');
         if base_url.is_empty() {
             return Err(OllamaBatchError::new("Ollama Base URL kosong", 400, false));
         }
 
+        let ip_limit = max_prompt_ips.clamp(1, 15);
+        let has_any_ip_intel = candidates.iter().any(|c| !c.ip_intel.is_empty());
         let mut short_to_real = HashMap::new();
         let summary_candidates: Vec<Value> = candidates
             .iter()
@@ -340,7 +349,7 @@ impl OllamaClient {
                 short_to_real.insert(short_id.to_ascii_lowercase(), c.candidate_id.clone());
                 short_to_real.insert((idx + 1).to_string(), c.candidate_id.clone());
                 short_to_real.insert(c.candidate_id.to_ascii_lowercase(), c.candidate_id.clone());
-                json!({
+                let mut item = json!({
                     "candidate_id": short_id,
                     "tenant": tenant,
                     "rule_id": c.rule_id,
@@ -355,7 +364,39 @@ impl OllamaClient {
                     "normalized_path": c.normalized_path,
                     "alert_count": c.alerts.len(),
                     "samples": c.samples,
-                })
+                });
+                if let Some(obj) = item.as_object_mut() {
+                    if !c.rule_groups.is_empty() {
+                        obj.insert("rule_groups".into(), json!(c.rule_groups));
+                    }
+                    if !c.decoders.is_empty() {
+                        obj.insert("decoder".into(), json!(c.decoders));
+                    }
+                    if !c.locations.is_empty() {
+                        obj.insert("location".into(), json!(c.locations));
+                    }
+                    if let Some(ref fs) = c.first_seen {
+                        obj.insert("first_seen".into(), Value::String(fs.clone()));
+                    }
+                    if let Some(ref ls) = c.last_seen {
+                        obj.insert("last_seen".into(), Value::String(ls.clone()));
+                    }
+                    if !c.response_bytes.is_empty() {
+                        obj.insert("response_bytes".into(), json!(c.response_bytes));
+                    }
+                }
+                if !c.ip_intel.is_empty()
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    let intel_arr: Vec<Value> = c
+                        .ip_intel
+                        .iter()
+                        .take(ip_limit)
+                        .map(IpIntelSummary::to_prompt_json)
+                        .collect();
+                    obj.insert("ip_intel".into(), Value::Array(intel_arr));
+                }
+                item
             })
             .collect();
 
@@ -364,11 +405,17 @@ impl OllamaClient {
                 "Tenant target: \"{tenant}\". Semua kandidat di bawah HANYA milik tenant \"{tenant}\"."
             ),
             "Skala Severity Wazuh (WAJIB): Level 0-6 = Low, Level 7-11 = Medium (contoh: rule level 10 adalah Medium, BUKAN Critical/High), Level 12-14 = High, Level 15+ = Critical.".to_owned(),
-            "Tugas: Klasifikasikan tiap candidate_id (TRUE_POSITIVE | NEEDS_REVIEW | FALSE_POSITIVE) dan berikan group_key semantik agar kampanye serangan sejenis (mis. scanning /.env lintas agent) bisa menyatu, sementara trafik legit (mis. /login.php, /api/v1/items) terpisah walau rule_id sama.".to_owned(),
-            "Pertahankan nilai candidate_id persis seperti di input (c1, c2, dst). Buat ai_reasoning ringkas (maksimal 1-2 kalimat singkat & padat) dan pastikan JSON tertutup lengkap.".to_owned(),
+            "Tugas Utama (Triage + Korelasi Insiden): Klasifikasikan tiap candidate_id (TRUE_POSITIVE | NEEDS_REVIEW | FALSE_POSITIVE) dan KORELASIKAN beberapa kandidat yang berasal dari SATU kejadian yang sama ke `group_key` yang IDENTIK — bukan sekadar menyamakan `rule_id`.".to_owned(),
+            "Contoh Korelasi: (1) Alert `agent_flooding` seperti Rule 202 (queue 90%) dan Rule 203 (queue overflow) pada host/agent yang sama dalam rentang waktu berdekatan HARUS memakai `group_key` yang sama dengan verdict `NEEDS_REVIEW`; (2) Tahapan probing/scan -> exploit -> brute-force dari IP/kampanye yang sama lintas agent juga memakai 1 `group_key`; (3) Pisahkan `group_key` trafik legit vs serangan meski `rule_id` sama; (4) Cek `response_bytes` untuk HTTP 500/503.".to_owned(),
+            "Pertahankan nilai candidate_id persis seperti di input (c1, c2, dst). Buat ai_reasoning ringkas (1-2 kalimat dengan bukti log nyata: IP/host/path/status/bytes/rule_groups) dan pastikan JSON tertutup lengkap.".to_owned(),
             "Format JSON WAJIB:".to_owned(),
             "{\"results\":[{\"candidate_id\":\"c1\",\"verdict\":\"TRUE_POSITIVE|NEEDS_REVIEW|FALSE_POSITIVE\",\"group_key\":\"slug-singkat\",\"incident_title\":\"Judul insiden ringkas\",\"ai_reasoning\":\"Alasan teknis singkat\"}]}".to_owned(),
         ];
+        if has_any_ip_intel {
+            prompt_lines.push(
+                "Konteks `ip_intel` lokal tersedia: pertimbangkan `verdict`, `score`, `abuse_score`, `vt_malicious`, `isp`/`asn`, `critical_outcome` (success/allowed), `subnet24`, `related_ips_count`, dan `target_hosts_count`. Satukan kampanye dari `subnet24`/ASN yang sama dalam satu `group_key` dan sebutkan bukti intel IP secara singkat di `ai_reasoning`.".to_owned(),
+            );
+        }
         if !existing_group_keys.is_empty() {
             let keys_json = serde_json::to_string(
                 &existing_group_keys.iter().take(20).cloned().collect::<Vec<_>>(),
@@ -524,9 +571,14 @@ impl OllamaClient {
         candidates: &'a [CandidateBucket],
         existing_group_keys: &'a [String],
         chunk_errors: &'a mut HashMap<String, String>,
-        depth: usize,
+        opts: MicroBatchOptions,
     ) -> Pin<Box<dyn Future<Output = HashMap<String, AiTriageItem>> + Send + 'a>> {
         Box::pin(async move {
+            let depth = opts.depth;
+            let next_opts = MicroBatchOptions {
+                depth: depth + 1,
+                max_prompt_ips: opts.max_prompt_ips,
+            };
             let record_err = |list: &[CandidateBucket], err_msg: &str, errs: &mut HashMap<String, String>| {
                 for c in list {
                     errs.insert(c.candidate_id.clone(), err_msg.to_owned());
@@ -534,7 +586,14 @@ impl OllamaClient {
             };
 
             let res = self
-                .call_single_batch(o, tenant, candidates, existing_group_keys, depth > 0)
+                .call_single_batch(
+                    o,
+                    tenant,
+                    candidates,
+                    existing_group_keys,
+                    depth > 0,
+                    opts.max_prompt_ips,
+                )
                 .await;
 
             match res {
@@ -552,7 +611,7 @@ impl OllamaClient {
                                 &missing,
                                 existing_group_keys,
                                 chunk_errors,
-                                depth + 1,
+                                next_opts,
                             )
                             .await;
                         for (k, v) in recovered {
@@ -573,6 +632,7 @@ impl OllamaClient {
                                 candidates,
                                 existing_group_keys,
                                 err.is_ai_format_error || candidates.len() == 1,
+                                opts.max_prompt_ips,
                             )
                             .await
                         {
@@ -590,7 +650,7 @@ impl OllamaClient {
                                             &missing,
                                             existing_group_keys,
                                             chunk_errors,
-                                            depth + 1,
+                                            next_opts,
                                         )
                                         .await;
                                     for (k, v) in recovered {
@@ -615,7 +675,7 @@ impl OllamaClient {
                                 left_cands,
                                 existing_group_keys,
                                 chunk_errors,
-                                depth + 1,
+                                next_opts,
                             )
                             .await;
                         let right = self
@@ -625,7 +685,7 @@ impl OllamaClient {
                                 right_cands,
                                 existing_group_keys,
                                 chunk_errors,
-                                depth + 1,
+                                next_opts,
                             )
                             .await;
                         for (k, v) in right {
@@ -647,6 +707,7 @@ impl OllamaClient {
         alerts: &[AlertWrapper],
         tenant: &str,
         fallback_title: &str,
+        ip_intel: &HashMap<String, IpIntelSummary>,
         resolve_alert_tenant: F,
     ) -> Result<AiSuggestExclusionsResult, AppError>
     where
@@ -659,6 +720,8 @@ impl OllamaClient {
 
         let mut seen_sample = HashSet::new();
         let mut compact_samples = Vec::new();
+        let mut sample_intel_list = Vec::new();
+        let mut seen_intel_ips = HashSet::new();
         for al in alerts {
             let raw = &al.raw_wazuh_alert;
             let sample_tenant = if !tenant.is_empty() {
@@ -673,6 +736,12 @@ impl OllamaClient {
             let http_status = extract_http_status(raw);
             let agent_name = json_str(raw, &["agent", "name"]).unwrap_or("").to_owned();
             let src_ip = extract_src_ip(raw);
+            if !src_ip.is_empty()
+                && seen_intel_ips.insert(src_ip.clone())
+                && let Some(intel) = ip_intel.get(&src_ip)
+            {
+                sample_intel_list.push(intel.to_prompt_json());
+            }
             let ua: String = extract_user_agent(raw).chars().take(100).collect();
             let referer: String = extract_referer(raw).chars().take(120).collect();
             let full_log: String = json_str(raw, &["full_log"])
@@ -707,7 +776,7 @@ impl OllamaClient {
             }
         }
 
-        let sys_prompt = [
+        let mut sys_prompt_lines = vec![
             "Anda adalah Analis SOC Senior yang bertugas merancang aturan Exclusion Whitelist Wazuh yang presisi dengan Multi-Condition Locking (AND logic) agar trafik jinak (False Positive) tersaring sebelum ke AI, TANPA membuka blind spot terhadap eksploitasi.",
             "Target utama yang tersedia:",
             "- path: URL / Request path (sertakan query parameter aman jika relevan, mis. *wsfunction=core_course_view_course*)",
@@ -725,11 +794,18 @@ impl OllamaClient {
             "2. Kunci `ruleIds` HANYA ke rule berbasis frekuensi (mis. 31151, 31153, 31154). DILARANG KERAS mengecualikan rule signature serangan (31103 SQLi, 31104 Path Traversal, 31105 XSS, 31106 Command Injection, 31109, 31110).",
             "3. Untuk path sensitif seperti endpoint autentikasi (/login), REST/RPC API (/api/*, /webservice/*), atau endpoint form dinamis, WAJIB isi syarat pengunci AND (`httpStatuses`, `srcIps` gateway internal, `userAgent` klien resmi, atau `referer` domain internal) dan gunakan * untuk ID/parameter dinamis.",
             "4. LARANGAN KERAS: JANGAN buat pola terlalu umum seperti \"/\", \"/*\", \"/service/\", \"/service/*\", atau \"/api/\" tanpa syarat pengunci.",
+        ];
+        if !sample_intel_list.is_empty() {
+            sys_prompt_lines.push(
+                "5. LARANGAN KEAMANAN IP INTEL: JANGAN PERNAH membuat rule `target: \"src_ip\"` atau memasukkan IP ke `srcIps` jika IP tersebut berstatus `Malicious`, `Suspicious`, atau memiliki `critical_outcome: true` di Reputasi IP sumber.",
+            );
+        }
+        sys_prompt_lines.push(
             "Mode pencocokan: wildcard (pakai *), contains, starts_with, regex. Keluarkan JSON valid sesuai schema dengan reasoning singkat dalam Bahasa Indonesia.",
-        ]
-        .join("\n");
+        );
+        let sys_prompt = sys_prompt_lines.join("\n");
 
-        let user_prompt = [
+        let mut user_prompt_lines = vec![
             format!(
                 "Tenant target: {}",
                 if tenant.is_empty() { "global" } else { tenant }
@@ -743,10 +819,18 @@ impl OllamaClient {
                 }
             ),
             format!("Total alert: {}", alerts.len()),
-            "Sampel alert unik:".to_owned(),
+        ];
+        if !sample_intel_list.is_empty() {
+            user_prompt_lines.push("Reputasi IP sumber (IP Intel lokal):".to_owned());
+            user_prompt_lines.push(
+                serde_json::to_string(&sample_intel_list).unwrap_or_else(|_| "[]".into()),
+            );
+        }
+        user_prompt_lines.push("Sampel alert unik:".to_owned());
+        user_prompt_lines.push(
             serde_json::to_string(&compact_samples).unwrap_or_else(|_| "[]".into()),
-        ]
-        .join("\n");
+        );
+        let user_prompt = user_prompt_lines.join("\n");
 
         let keep_alive = if o.keep_alive.trim().is_empty() {
             "2m"
@@ -810,6 +894,13 @@ impl OllamaClient {
             .cloned()
             .unwrap_or_default();
 
+        let risky_ips: HashSet<String> = ip_intel
+            .iter()
+            .filter(|(_, info)| info.is_risky())
+            .map(|(ip, _)| ip.clone())
+            .collect();
+        let mut guarded_ips: HashSet<String> = HashSet::new();
+
         let mut cleaned = Vec::new();
         let mut seen_keys = HashSet::new();
         for (i, mut rule_val) in raw_rules.into_iter().enumerate() {
@@ -824,9 +915,28 @@ impl OllamaClient {
                 obj.insert("enabled".into(), Value::Bool(true));
                 obj.insert("source".into(), Value::String("ai_suggest".into()));
             }
-            let Some(san) = sanitize_exclusion_rule_value(&rule_val, i) else {
+            let Some(mut san) = sanitize_exclusion_rule_value(&rule_val, i) else {
                 continue;
             };
+            if san.target == "src_ip" && risky_ips.contains(san.pattern.trim()) {
+                guarded_ips.insert(san.pattern.trim().to_owned());
+                continue;
+            }
+            if !san.src_ips.is_empty() && !risky_ips.is_empty() {
+                let before_len = san.src_ips.len();
+                san.src_ips.retain(|ip| {
+                    let t = ip.trim();
+                    if risky_ips.contains(t) {
+                        guarded_ips.insert(t.to_owned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if san.src_ips.len() != before_len && !san.note.is_empty() {
+                    san.note.push_str(" (IP berisiko dihapus otomatis oleh IP Intel guard)");
+                }
+            }
             if san.target == "path" && is_overly_broad_path_pattern(&san.pattern) {
                 continue;
             }
@@ -836,7 +946,7 @@ impl OllamaClient {
             }
         }
 
-        let final_rules = if cleaned.is_empty() {
+        let mut final_rules = if cleaned.is_empty() {
             let raw_values: Vec<Value> = alerts
                 .iter()
                 .map(|a| a.raw_wazuh_alert.clone())
@@ -845,14 +955,43 @@ impl OllamaClient {
         } else {
             cleaned
         };
+        if !risky_ips.is_empty() {
+            final_rules.retain(|r| {
+                if r.target == "src_ip" && risky_ips.contains(r.pattern.trim()) {
+                    guarded_ips.insert(r.pattern.trim().to_owned());
+                    false
+                } else {
+                    true
+                }
+            });
+            for r in &mut final_rules {
+                r.src_ips.retain(|ip| {
+                    let t = ip.trim();
+                    if risky_ips.contains(t) {
+                        guarded_ips.insert(t.to_owned());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
 
-        let reasoning = parsed
+        let mut reasoning = parsed
             .as_ref()
             .and_then(|p| p.get("reasoning"))
             .and_then(Value::as_str)
             .unwrap_or("Saran exclusion dihasilkan oleh AI berdasarkan pola sampel alert.")
             .trim()
             .to_owned();
+        if !guarded_ips.is_empty() {
+            let mut blocked_list: Vec<String> = guarded_ips.into_iter().collect();
+            blocked_list.sort();
+            reasoning.push_str(&format!(
+                " [IP Intel Guard: {} dihapus dari syarat pengecualian IP karena berstatus berisiko/critical outcome.]",
+                blocked_list.join(", ")
+            ));
+        }
 
         Ok(AiSuggestExclusionsResult {
             ok: true,

@@ -5,15 +5,15 @@ use serde_json::Value;
 
 use crate::services::exclusions::{
     derive_exclusion_rules_from_alerts, evaluate_exclusions, extract_alert_timestamp,
-    extract_http_status, extract_path_candidates, extract_src_ip, extract_user_agent,
-    json_scalar_string, json_str, normalize_path, normalize_tenant_scope,
+    extract_http_status, extract_path_candidates, extract_response_bytes, extract_src_ip,
+    extract_user_agent, json_scalar_string, json_str, normalize_path, normalize_tenant_scope,
     sanitize_exclusion_rule_value,
 };
 use crate::services::ollama_client::severity_label;
 use crate::services::triage::models::{
     AgentRef, AlertWrapper, AppError, CandidateBucket, CandidateSample, ExcludedAlertEntry,
-    ExclusionRule, QueueFilters, TriageBuckets, TriageGroup, UnanalyzedReason, VALID_VERDICTS,
-    VerdictCounts, now_iso, parse_iso_ms, random_hex,
+    ExclusionRule, IpIntelSummary, QueueFilters, TriageBuckets, TriageGroup, UnanalyzedReason,
+    VALID_VERDICTS, VerdictCounts, now_iso, parse_iso_ms, random_hex,
 };
 
 pub fn wildcard_to_regex(pattern: &str) -> Result<Regex, regex::Error> {
@@ -207,6 +207,14 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
             tenant: tenant.clone(),
             rule_id: rule_id.clone(),
             rule_desc: rule_desc.clone(),
+            rule_groups: Vec::new(),
+            decoders: Vec::new(),
+            locations: Vec::new(),
+            response_bytes: Vec::new(),
+            first_seen: None,
+            last_seen: None,
+            first_seen_ms: None,
+            last_seen_ms: None,
             mitre: raw.get("rule").and_then(|r| r.get("mitre")).cloned(),
             max_rule_level: rule_level,
             normalized_path: if norm_path == "none" {
@@ -219,10 +227,55 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
             source_ips: Vec::new(),
             alerts: Vec::new(),
             samples: Vec::new(),
+            ip_intel: Vec::new(),
             agent_keys: HashSet::new(),
             ip_keys: HashSet::new(),
             sample_keys: HashSet::new(),
         });
+
+        if let Some(arr) = raw
+            .get("rule")
+            .and_then(|r| r.get("groups"))
+            .and_then(Value::as_array)
+        {
+            for g in arr {
+                if let Some(s) = g.as_str().map(str::trim)
+                    && !s.is_empty()
+                    && !cand.rule_groups.contains(&s.to_owned())
+                {
+                    cand.rule_groups.push(s.to_owned());
+                }
+            }
+        }
+        if let Some(dec) = json_str(raw, &["decoder", "name"]).map(str::trim)
+            && !dec.is_empty()
+            && !cand.decoders.contains(&dec.to_owned())
+        {
+            cand.decoders.push(dec.to_owned());
+        }
+        if let Some(loc) = json_str(raw, &["location"]).map(str::trim)
+            && !loc.is_empty()
+            && !cand.locations.contains(&loc.to_owned())
+        {
+            cand.locations.push(loc.to_owned());
+        }
+        if let Some(bytes) = extract_response_bytes(raw)
+            && cand.response_bytes.len() < 8
+            && !cand.response_bytes.contains(&bytes)
+        {
+            cand.response_bytes.push(bytes);
+        }
+        if let Some(ts) = extract_alert_timestamp(raw) {
+            let ts_ms = parse_iso_ms(&ts).unwrap_or(0);
+            if cand.first_seen_ms.is_none_or(|prev| ts_ms < prev) {
+                cand.first_seen_ms = Some(ts_ms);
+                cand.first_seen = Some(ts.clone());
+            }
+            if cand.last_seen_ms.is_none_or(|prev| ts_ms > prev) {
+                cand.last_seen_ms = Some(ts_ms);
+                cand.last_seen = Some(ts);
+            }
+        }
 
         if rule_level > cand.max_rule_level {
             cand.max_rule_level = rule_level;
@@ -335,7 +388,8 @@ pub fn recompute_group_metadata(group: &mut TriageGroup) {
         .collect::<Vec<_>>()
         .join(", ");
     group.agents = agents;
-    group.source_ips = source_ips;
+    group.source_ips = source_ips.clone();
+    group.ip_intel.retain(|entry| source_ips.iter().any(|ip| ip == &entry.ip));
     group.rule_ids = rule_ids;
     group.max_rule_level = max_lvl;
     group.severity_label = severity_label(max_lvl).to_owned();
@@ -351,7 +405,106 @@ pub fn recompute_group_metadata(group: &mut TriageGroup) {
     }
 }
 
+fn verdict_rank(verdict: &str) -> u8 {
+    match verdict.trim().to_ascii_uppercase().as_str() {
+        "TRUE_POSITIVE" => 3,
+        "NEEDS_REVIEW" => 2,
+        "FALSE_POSITIVE" => 1,
+        _ => 0,
+    }
+}
+
+fn operational_incident_family(group: &TriageGroup) -> Option<String> {
+    if group.unanalyzed || group.agents.len() != 1 || group.alerts.is_empty() {
+        return None;
+    }
+    let agent_key = group.agents[0].name.trim().to_ascii_lowercase();
+    if agent_key.is_empty() {
+        return None;
+    }
+
+    let is_agent_flooding = group.alerts.iter().all(|a| {
+        let raw = &a.raw_wazuh_alert;
+        let rid = json_scalar_string(raw, &["rule", "id"]).unwrap_or_default();
+        let has_group = raw
+            .get("rule")
+            .and_then(|r| r.get("groups"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("agent_flooding")))
+            });
+        has_group || matches!(rid.trim(), "202" | "203" | "204" | "205")
+    });
+    if is_agent_flooding {
+        return Some(format!("{}|agent_flooding|{agent_key}", group.tenant_mapped));
+    }
+
+    let is_agent_lifecycle = group.alerts.iter().all(|a| {
+        let raw = &a.raw_wazuh_alert;
+        let rid = json_scalar_string(raw, &["rule", "id"]).unwrap_or_default();
+        let has_ossec = raw
+            .get("rule")
+            .and_then(|r| r.get("groups"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("ossec")))
+            });
+        has_ossec && matches!(rid.trim(), "503" | "504" | "506")
+    });
+    if is_agent_lifecycle {
+        return Some(format!("{}|agent_lifecycle|{agent_key}", group.tenant_mapped));
+    }
+
+    None
+}
+
+fn groups_within_window(a: &TriageGroup, b: &TriageGroup, max_gap_ms: i64) -> bool {
+    let bounds = |g: &TriageGroup| -> Option<(i64, i64)> {
+        let first = g.first_seen.as_deref().and_then(parse_iso_ms);
+        let last = g.last_seen.as_deref().and_then(parse_iso_ms);
+        match (first, last) {
+            (Some(f), Some(l)) => Some((f.min(l), f.max(l))),
+            (Some(t), None) | (None, Some(t)) => Some((t, t)),
+            (None, None) => None,
+        }
+    };
+    let (Some((a_min, a_max)), Some((b_min, b_max))) = (bounds(a), bounds(b)) else {
+        return true;
+    };
+    if a_max < b_min {
+        (b_min - a_max) <= max_gap_ms
+    } else if b_max < a_min {
+        (a_min - b_max) <= max_gap_ms
+    } else {
+        true
+    }
+}
+
 pub fn merge_alert_wrappers_into_group(target: &mut TriageGroup, incoming: &TriageGroup) {
+    let prev_rank = verdict_rank(&target.verdict);
+    let next_rank = verdict_rank(&incoming.verdict);
+    if next_rank > prev_rank {
+        target.verdict = incoming.verdict.clone();
+        if !incoming.incident_title.is_empty() {
+            target.incident_title = incoming.incident_title.clone();
+        }
+        if !incoming.ai_model.is_empty() {
+            target.ai_model = incoming.ai_model.clone();
+        }
+    } else if next_rank == prev_rank
+        && incoming.max_rule_level > target.max_rule_level
+        && !incoming.incident_title.is_empty()
+    {
+        target.incident_title = incoming.incident_title.clone();
+        if !incoming.ai_model.is_empty() {
+            target.ai_model = incoming.ai_model.clone();
+        }
+    } else if target.ai_model.is_empty() && !incoming.ai_model.is_empty() {
+        target.ai_model = incoming.ai_model.clone();
+    }
+
     let mut seen_alert_ids: HashSet<String> =
         target.alerts.iter().map(|a| a.alert_id.clone()).collect();
     for item in &incoming.alerts {
@@ -386,6 +539,7 @@ pub fn merge_alert_wrappers_into_group(target: &mut TriageGroup, incoming: &Tria
         }
     }
     target.source_ips = merged_ips;
+    target.ip_intel = merge_ip_intel_lists(&target.ip_intel, &incoming.ip_intel);
 
     let mut rule_keys = HashSet::new();
     let mut merged_rules = Vec::new();
@@ -416,20 +570,65 @@ pub fn merge_alert_wrappers_into_group(target: &mut TriageGroup, incoming: &Tria
         target.last_seen = Some(times.last().unwrap().1.clone());
     }
 
-    if !incoming.ai_reasoning.is_empty() && target.ai_reasoning.is_empty() {
-        target.ai_reasoning = incoming.ai_reasoning.clone();
+    let inc_reason = incoming.ai_reasoning.trim();
+    if !inc_reason.is_empty() {
+        if target.ai_reasoning.trim().is_empty() {
+            target.ai_reasoning = inc_reason.to_owned();
+        } else if !target.ai_reasoning.contains(inc_reason) {
+            let combined = format!("{} · {}", target.ai_reasoning.trim(), inc_reason);
+            target.ai_reasoning = combined.chars().take(420).collect();
+        }
     }
+}
+
+pub fn merge_ip_intel_lists(
+    existing: &[IpIntelSummary],
+    incoming: &[IpIntelSummary],
+) -> Vec<IpIntelSummary> {
+    let mut by_ip: HashMap<String, IpIntelSummary> = HashMap::new();
+    for item in existing.iter().chain(incoming.iter()) {
+        let key = item.ip.trim().to_owned();
+        if key.is_empty() {
+            continue;
+        }
+        match by_ip.get(&key) {
+            Some(prev) => {
+                if (item.found && !prev.found)
+                    || (item.found == prev.found && item.composite_score > prev.composite_score)
+                {
+                    by_ip.insert(key, item.clone());
+                }
+            }
+            None => {
+                by_ip.insert(key, item.clone());
+            }
+        }
+    }
+    let mut list: Vec<IpIntelSummary> = by_ip.into_values().collect();
+    list.sort_by(|a, b| {
+        b.composite_score
+            .cmp(&a.composite_score)
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    list
 }
 
 pub fn append_semantic_groups_to_list(
     target_list: &mut Vec<TriageGroup>,
     group_payloads: Vec<TriageGroup>,
 ) {
+    const OPERATIONAL_WINDOW_MS: i64 = 30 * 60 * 1000;
     for group_payload in group_payloads {
+        let incoming_family = operational_incident_family(&group_payload);
         if let Some(existing) = target_list.iter_mut().find(|g| {
-            g.tenant_mapped == group_payload.tenant_mapped
-                && g.verdict == group_payload.verdict
+            let same_key = g.tenant_mapped == group_payload.tenant_mapped
                 && g.group_key == group_payload.group_key
+                && g.unanalyzed == group_payload.unanalyzed;
+            let same_op_family = incoming_family.as_ref().is_some_and(|fam| {
+                operational_incident_family(g).as_ref() == Some(fam)
+                    && groups_within_window(g, &group_payload, OPERATIONAL_WINDOW_MS)
+            });
+            same_key || same_op_family
         }) {
             merge_alert_wrappers_into_group(existing, &group_payload);
         } else {
@@ -490,6 +689,21 @@ pub fn filter_and_sort_groups(groups: &[TriageGroup], filters: &QueueFilters) ->
             }
             for al in &g.alerts {
                 parts.push(&al.alert_id);
+            }
+            for intel in &g.ip_intel {
+                parts.push(&intel.verdict);
+                if let Some(ref isp) = intel.isp {
+                    parts.push(isp);
+                }
+                if let Some(ref asn) = intel.asn {
+                    parts.push(asn);
+                }
+                if let Some(ref cc) = intel.country_code {
+                    parts.push(cc);
+                }
+                if let Some(ref sub) = intel.subnet24 {
+                    parts.push(sub);
+                }
             }
             parts.join(" ").to_ascii_lowercase().contains(&q)
         });
@@ -798,8 +1012,15 @@ pub fn split_group_alerts_in_list(
         rule_ids: Vec::new(),
         alert_count: moved.len(),
         ai_reasoning: format!("Dipisahkan manual oleh analis dari grup \"{origin_label}\"."),
+        ai_model: source_group.ai_model.clone(),
         first_seen: None,
         last_seen: None,
+        ip_intel: source_group
+            .ip_intel
+            .iter()
+            .filter(|intel| moved.iter().any(|al| extract_src_ip(&al.raw_wazuh_alert) == intel.ip))
+            .cloned()
+            .collect(),
         alerts: moved,
     };
     recompute_group_metadata(&mut new_group);

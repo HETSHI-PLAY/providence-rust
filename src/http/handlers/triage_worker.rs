@@ -20,14 +20,23 @@ pub async fn worker_control(engine: Inject<Arc<TriageEngine>>, request: Request)
     }
 }
 
+pub async fn overview(engine: Inject<Arc<TriageEngine>>) -> Response {
+    json_ok(engine.get_overview().await)
+}
+
 pub async fn queue(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let qmap = parse_query_map(&request);
+    let compact = matches!(qmap.get("compact").map(String::as_str), Some("1" | "true"));
     let filters = QueueFilters {
         verdict: qmap.get("verdict").cloned().unwrap_or_default(),
         tenant: qmap.get("tenant").cloned().unwrap_or_default(),
         q: qmap.get("q").cloned().unwrap_or_default(),
     };
-    json_ok(engine.get_queue_snapshot(filters).await)
+    if compact {
+        json_ok(engine.get_queue_snapshot_compact(filters).await)
+    } else {
+        json_ok(engine.get_queue_snapshot(filters).await)
+    }
 }
 
 pub async fn stats(engine: Inject<Arc<TriageEngine>>) -> Response {
@@ -36,10 +45,7 @@ pub async fn stats(engine: Inject<Arc<TriageEngine>>) -> Response {
 
 pub async fn live(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let qmap = parse_query_map(&request);
-    let size = qmap
-        .get("size")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(500);
+    let size = qmap.get("size").and_then(|s| s.parse::<usize>().ok());
     let query = LiveFeedQuery {
         range: qmap.get("range").cloned().unwrap_or_default(),
         scope: qmap
@@ -59,27 +65,52 @@ pub async fn live(engine: Inject<Arc<TriageEngine>>, request: Request) -> Respon
     }
 }
 
-pub async fn stream(engine: Inject<Arc<TriageEngine>>) -> EventStream {
+pub async fn stream(engine: Inject<Arc<TriageEngine>>, request: Request) -> EventStream {
+    let qmap = parse_query_map(&request);
+    let scope = qmap
+        .get("scope")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let compact = matches!(qmap.get("compact").map(String::as_str), Some("1" | "true"));
+    let send_initial = !matches!(qmap.get("initial").map(String::as_str), Some("0" | "false"));
+
     let eng = Arc::clone(&*engine);
     let mut rx = eng.subscribe_sse();
     EventStream::channel(async move |sse| {
-        if let Ok(state_json) =
-            serde_json::to_string(&eng.get_queue_snapshot(QueueFilters::default()).await)
-        {
-            sse.send(Event::new("state", state_json)).await?;
-        }
-        if let Ok(worker_json) = serde_json::to_string(&eng.get_worker_status().await) {
-            sse.send(Event::new("worker", worker_json)).await?;
-        }
-        if let Ok(b24_json) =
-            serde_json::to_string(&eng.get_batch24h_snapshot(QueueFilters::default()).await)
-        {
-            sse.send(Event::new("batch24h", b24_json)).await?;
+        if send_initial {
+            if (scope.is_empty() || scope == "triage")
+                && let Ok(state_json) = serde_json::to_string(&if compact {
+                    eng.get_queue_snapshot_compact(QueueFilters::default()).await
+                } else {
+                    eng.get_queue_snapshot(QueueFilters::default()).await
+                })
+            {
+                sse.send(Event::new("state", state_json)).await?;
+            }
+            if let Ok(worker_json) = serde_json::to_string(&eng.get_worker_status().await) {
+                sse.send(Event::new("worker", worker_json)).await?;
+            }
+            if (scope.is_empty() || scope == "batch24h")
+                && let Ok(b24_json) = serde_json::to_string(&if compact {
+                    eng.get_batch24h_snapshot_compact(QueueFilters::default())
+                        .await
+                } else {
+                    eng.get_batch24h_snapshot(QueueFilters::default()).await
+                })
+            {
+                sse.send(Event::new("batch24h", b24_json)).await?;
+            }
         }
 
         loop {
             match rx.recv().await {
                 Ok(msg) => {
+                    if scope == "triage" && msg.event == "batch24h" {
+                        continue;
+                    }
+                    if scope == "batch24h" && msg.event == "state" {
+                        continue;
+                    }
                     sse.send(Event::new(msg.event, msg.data)).await?;
                 }
                 Err(RecvError::Lagged(_)) => continue,

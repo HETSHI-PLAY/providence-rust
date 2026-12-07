@@ -44,6 +44,8 @@ static RE_HTTP_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static RE_HTTP_STATUS_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[1-5]\d{2}$").unwrap());
 static RE_HTTP_STATUS_LOG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"HTTP/[12](?:\.\d)?"\s+([1-5]\d\d)\b"#).unwrap());
+static RE_HTTP_BYTES_LOG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"HTTP/[12](?:\.\d)?"\s+[1-5]\d\d\s+(\d+)\b"#).unwrap());
 static RE_UUID_PATH: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         .case_insensitive(true)
@@ -256,6 +258,41 @@ pub fn extract_http_status(raw: &Value) -> String {
         return m.as_str().to_owned();
     }
     String::new()
+}
+
+pub fn extract_response_bytes(raw: &Value) -> Option<u64> {
+    let field_paths: &[&[&str]] = &[
+        &["data", "bytes"],
+        &["data", "size"],
+        &["data", "response_bytes"],
+        &["data", "http", "length"],
+        &["data", "http", "bytes"],
+        &["data", "http", "response_bytes"],
+    ];
+    for path in field_paths {
+        let mut cur = Some(raw);
+        for seg in *path {
+            cur = cur.and_then(|v| v.get(*seg));
+        }
+        if let Some(val) = cur {
+            if let Some(n) = val.as_u64() {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str()
+                && let Ok(n) = s.trim().parse::<u64>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    let full_log = json_str(raw, &["full_log"]).unwrap_or_default();
+    if let Some(cap) = RE_HTTP_BYTES_LOG.captures(full_log)
+        && let Some(m) = cap.get(1)
+        && let Ok(n) = m.as_str().parse::<u64>()
+    {
+        return Some(n);
+    }
+    None
 }
 
 pub fn extract_filename_candidates(raw: &Value) -> Vec<String> {

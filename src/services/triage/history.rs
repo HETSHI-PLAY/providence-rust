@@ -4,11 +4,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::services::exclusions::{extract_src_ip, json_scalar_string, json_str};
+use crate::services::ip_intel_client::format_ip_intel_handoff_markdown;
 use crate::services::triage::grouping::resolve_tenant;
 use crate::services::triage::models::{
-    AlertWrapper, AppError, CaseHistoryEntry, HANDOFF_TTL_MS, HandoffPayload, MAX_ALERTS_PER_CASE,
-    MAX_HANDOFFS, ServerConfig, StoredHandoff, TriageGroup, format_ms_iso, now_iso, now_ms,
-    parse_iso_ms, random_hex,
+    AlertWrapper, AppError, CaseHistoryEntry, HANDOFF_TTL_MS, HandoffPayload, IpIntelSummary,
+    MAX_ALERTS_PER_CASE, MAX_HANDOFFS, ServerConfig, StoredHandoff, TriageGroup, format_ms_iso,
+    now_iso, now_ms, parse_iso_ms, random_hex,
 };
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -226,6 +227,7 @@ pub struct HandoffBuildInput<'a> {
     pub created_by: Option<String>,
     pub iris_case_id: Option<String>,
     pub iris_ticket_number: Option<String>,
+    pub ip_intel: Vec<IpIntelSummary>,
 }
 
 pub fn build_handoff_and_history(input: HandoffBuildInput<'_>) -> (StoredHandoff, CaseHistoryEntry) {
@@ -238,6 +240,7 @@ pub fn build_handoff_and_history(input: HandoffBuildInput<'_>) -> (StoredHandoff
         created_by,
         iris_case_id,
         iris_ticket_number,
+        ip_intel,
     } = input;
     let created_ms = now_ms();
     let created_at = format_ms_iso(created_ms);
@@ -288,6 +291,8 @@ pub fn build_handoff_and_history(input: HandoffBuildInput<'_>) -> (StoredHandoff
         "soc".to_owned()
     };
 
+    let ip_intel_summary = format_ip_intel_handoff_markdown(&ip_intel);
+
     let payload = HandoffPayload {
         token: token.clone(),
         tenant: tenant.to_owned(),
@@ -297,6 +302,8 @@ pub fn build_handoff_and_history(input: HandoffBuildInput<'_>) -> (StoredHandoff
         created_by: created_by.clone(),
         created_at: created_at.clone(),
         expires_at,
+        ip_intel,
+        ip_intel_summary,
     };
 
     let history_entry = CaseHistoryEntry {

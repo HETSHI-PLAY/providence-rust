@@ -57,3 +57,29 @@ pub async fn test_diptera(engine: Inject<Arc<TriageEngine>>, request: Request) -
         Err(err) => app_error_response(err),
     }
 }
+
+pub async fn resolve_tenants(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = parse_json_value(&request).ok();
+    match engine.resolve_tenants(body).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn test_ip_intel(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = match parse_json_value(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    match engine.test_ip_intel(Some(body)).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn enrich_ip_intel(engine: Inject<Arc<TriageEngine>>) -> Response {
+    match engine.enrich_existing_groups_ip_intel().await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}

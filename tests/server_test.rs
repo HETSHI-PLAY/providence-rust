@@ -62,6 +62,14 @@ async fn main_page_and_whitelisted_assets_are_served() {
     for path in [
         "/",
         "/index.html",
+        "/triage",
+        "/batch-24h",
+        "/live",
+        "/history",
+        "/exclusions",
+        "/stats",
+        "/evaluations",
+        "/settings",
         "/css/styles.css",
         "/css/tenants.css",
         "/js/app.js",
@@ -77,6 +85,9 @@ async fn main_page_and_whitelisted_assets_are_served() {
 
     let index = app.get("/").await;
     index.assert_ok().assert_see("Providence");
+
+    let triage_page = app.get("/triage").await;
+    triage_page.assert_ok().assert_see("Providence");
 
     let health = app.get("/healthz").await;
     health.assert_ok();

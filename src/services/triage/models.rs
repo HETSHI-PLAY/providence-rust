@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_ACTIVE_GROUPS: usize = 500;
+pub const MAX_ACTIVE_GROUPS: usize = 1000;
 pub const MAX_CASE_HISTORY: usize = 2000;
-pub const MAX_SEEN_IDS: usize = 20000;
+pub const MAX_AI_EVALUATIONS: usize = 3000;
+pub const MAX_SEEN_IDS: usize = 100_000;
 pub const MAX_ALERTS_PER_CASE: usize = 1000;
 pub const OLLAMA_MICRO_BATCH_SIZE: usize = 8;
 pub const HANDOFF_TTL_MS: i64 = 15 * 60 * 1000;
@@ -13,9 +14,9 @@ pub const MAX_HANDOFFS: usize = 100;
 
 pub const VALID_VERDICTS: &[&str] = &["TRUE_POSITIVE", "NEEDS_REVIEW", "FALSE_POSITIVE"];
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+pub const LEGACY_DEFAULT_SYSTEM_PROMPT: &str = "\
 Anda adalah Analis SOC L1 senior yang bertugas melakukan pre-triage alert Wazuh (severity Medium hingga Critical, level >= 7) secara micro-batch untuk SATU tenant tertentu.
-Analisis konteks log secara mendalam (URL/URI, payload, HTTP status, User-Agent, source IP, dan sampel full_log) — JANGAN hanya bergantung pada rule.id atau rule.description.
+Analisis konteks log secara mendalam (URL/URI, payload, HTTP status, User-Agent, source IP, konteks IP Intel lokal bila tersedia, dan sampel full_log) — JANGAN hanya bergantung pada rule.id atau rule.description.
 
 Skala Severity Wazuh Resmi (WAJIB dipatuhi dalam reasoning):
 - Level 0–6: Low
@@ -24,13 +25,48 @@ Skala Severity Wazuh Resmi (WAJIB dipatuhi dalam reasoning):
 - Level 15+: Critical
 
 Aturan Klasifikasi:
-1. TRUE_POSITIVE: Indikasi kuat eksploitasi CVE, serangan aktif, brute-force berhasil, web scanning ke file sensitif (/.env, /.git, /phpmyadmin, shell), SQLi, XSS, atau C2.
-2. NEEDS_REVIEW: Aktivitas anomali mencurigakan yang butuh verifikasi konteks (misal: vulnerability scanner tanpa eksploitasi berhasil, perubahan konfigurasi sistem, atau lonjakan error 500 tidak wajar).
+1. TRUE_POSITIVE: Indikasi kuat eksploitasi CVE, serangan aktif, brute-force berhasil, web scanning ke file sensitif (/.env, /.git, /phpmyadmin, shell), SQLi, XSS, C2, atau IP sumber memiliki reputasi Malicious / `critical_outcome: true` pada IP Intel lokal.
+2. NEEDS_REVIEW: Aktivitas anomali mencurigakan yang butuh verifikasi konteks (misal: vulnerability scanner tanpa eksploitasi berhasil, IP Suspicious, perubahan konfigurasi sistem, atau lonjakan error 500 tidak wajar).
 3. FALSE_POSITIVE: Trafik pengguna normal/legit yang memicu rule sensitif (misal: error 400/404 pada endpoint aplikasi valid seperti /login.php, /api/v1/items, kesalahan input user biasa, atau crawler/healthcheck internal).
 
 Aturan Pengelompokan:
 - Pisahkan pengelompokan (group_key) antara trafik legit dan aktivitas serangan meskipun memiliki rule.id Wazuh yang sama.
-- Gabungkan kandidat yang merupakan kampanye serangan yang sama ke dalam satu insiden walaupun menyasar beberapa agent berbeda di dalam tenant ini.
+- Gabungkan kandidat yang merupakan kampanye serangan yang sama ke dalam satu insiden walaupun menyasar beberapa agent berbeda di dalam tenant ini (termasuk serangan terkoordinasi dari subnet `/24` atau ASN yang sama).
+Keluarkan output HANYA dalam format JSON valid sesuai skema yang diminta.";
+
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+Anda adalah Analis SOC L1 Senior yang melakukan pre-triage dan korelasi insiden alert Wazuh (level >= 7) secara micro-batch untuk SATU tenant.
+Analisis bukti nyata pada log (URI/path, payload, HTTP status, ukuran respons/bytes, User-Agent, source IP, target host, rule.groups, decoder, location, dan full_log). DILARANG hanya menyalin atau percaya mentah-mentah pada rule.id atau rule.description.
+
+=== SKALA SEVERITY WAZUH RESMI (WAJIB DIPATUHI) ===
+- Level 0–6  : Low
+- Level 7–11 : Medium (contoh: Level 10 adalah Medium, BUKAN High/Critical)
+- Level 12–14: High
+- Level 15+  : Critical
+
+=== MATRIKS KLASIFIKASI (INTENT × OUTCOME) ===
+1. TRUE_POSITIVE:
+   - Serangan/eksploitasi aktif atau berhasil: SQLi, XSS, RCE, LFI/RFI, webshell upload, brute-force berhasil, akses sukses (HTTP 200/302) ke file sensitif (/.env, /.git, /heapdump, /.aws/credentials), atau IP sumber berstatus Malicious / `critical_outcome: true` pada IP Intel lokal.
+   - Serangan otomatis yang jelas berniat jahat meskipun gagal (HTTP 400/403/404): probing celah CVE spesifik (misal: /xmlrpc.php dengan Python-xmlrpc, /admin/tool/installaddon, /spaces/viewdefaultdecorator.action, action=wdpsso_step1, path judol/backdoor).
+   *Catatan dampak:* Jika semua respons 404/403, tetap klasifikasikan TRUE_POSITIVE namun jelaskan di reasoning bahwa serangan GAGAL / Low Impact (Reconnaissance).
+
+2. NEEDS_REVIEW:
+   - Anomali yang ambigu atau berpotensi mengganggu operasional: lonjakan HTTP 500/503 saat pemindaian (perlu verifikasi apakah blokir WAF, PHP-FPM overload, atau unhandled exception yang membocorkan stack trace).
+   - Perubahan file/konfigurasi sistem (FIM/syscheck), anomali kesehatan/flooding agent seperti `agent_flooding` / agent buffer 90%–100% / event queue overflow, atau aktivitas login/SSH tidak biasa dari IP internal/tidak dikenal yang butuh konfirmasi tim sysadmin.
+   - Pemindaian umum tanpa payload eksploitasi yang jelas dan tidak dapat dipastikan apakah scanner internal atau eksternal.
+
+3. FALSE_POSITIVE:
+   - Trafik web legit yang memicu rule sensitif: error 400/404/422 pada endpoint aplikasi valid (misal: /login, /api/*, /mhs/*, /krs/*), kesalahan input user, atau crawler sah (Googlebot terverifikasi, healthcheck internal).
+   - Noise bawaan OS/Container (Host-based): Wazuh rootcheck pada mount point virtual container (seperti /dev/.lxc/proc/*, /dev/.udev/*), log AppArmor rutin (ubuntu_pro_esm_cache), atau perubahan file temporary/cache aplikasi yang normal.
+
+=== ATURAN ANALISA & PENGELOMPOKAN INSIDEN ===
+- Cek konsistensi ukuran respons (`response_bytes`): HTTP 500/503 dengan ukuran bytes yang hampir identik di banyak path acak menandakan halaman error/WAF kustom, bukan kebocoran data.
+- JANGAN sekadar mengelompokkan rule_id yang sama: korelasikan beberapa kandidat yang merupakan tahapan atau gejala dari SATU kejadian/insiden ke `group_key` yang SAMA (contoh: `agent_flooding` Rule 202 buffer 90% dan Rule 203 queue overflow pada host yang sama -> satukan menjadi 1 insiden `NEEDS_REVIEW`; atau probing -> exploit -> brute-force dari IP/kampanye yang sama atau subnet `/24`/ASN yang sama pada IP Intel lokal -> satukan ke 1 `group_key`).
+- Pisahkan `group_key` antara trafik legit dan aktivitas serangan meskipun memiliki `rule.id` yang sama.
+- Gabungkan aktivitas dari kampanye/IP penyerang yang sama ke dalam satu insiden walaupun menyasar beberapa agent berbeda di dalam tenant ini.
+- DILARANG mengatribusikan ke kelompok APT/negara tertentu tanpa bukti eksplisit di log.
+- Setiap reasoning WAJIB menyebut bukti konkret dari log (IP, path/file, HTTP status, bytes, host/agent, rule group, atau User-Agent).
+
 Keluarkan output HANYA dalam format JSON valid sesuai skema yang diminta.";
 
 pub fn default_exclusion_rules() -> Vec<ExclusionRule> {
@@ -196,6 +232,8 @@ pub struct WazuhConfig {
     #[serde(default = "default_live_refresh_sec")]
     pub live_refresh_sec: u64,
     #[serde(default)]
+    pub default_fetch_size: usize,
+    #[serde(default)]
     pub tenant_mapping: BTreeMap<String, String>,
 }
 
@@ -234,6 +272,7 @@ impl Default for WazuhConfig {
             max_rule_level: 15,
             poll_interval_min: 3,
             live_refresh_sec: 10,
+            default_fetch_size: 0,
             tenant_mapping: BTreeMap::new(),
         }
     }
@@ -252,6 +291,7 @@ pub struct ClientWazuhConfig {
     pub max_rule_level: i64,
     pub poll_interval_min: u64,
     pub live_refresh_sec: u64,
+    pub default_fetch_size: usize,
     pub tenant_mapping: BTreeMap<String, String>,
 }
 
@@ -268,6 +308,7 @@ impl From<&WazuhConfig> for ClientWazuhConfig {
             max_rule_level: w.max_rule_level,
             poll_interval_min: w.poll_interval_min,
             live_refresh_sec: w.live_refresh_sec,
+            default_fetch_size: w.default_fetch_size,
             tenant_mapping: w.tenant_mapping.clone(),
         }
     }
@@ -409,6 +450,280 @@ fn default_source_manual() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IpIntelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ip_intel_mode")]
+    pub mode: String,
+    #[serde(default = "default_ip_intel_sidecar_url")]
+    pub sidecar_url: String,
+    #[serde(default = "default_ip_intel_pg_host")]
+    pub pg_host: String,
+    #[serde(default = "default_ip_intel_pg_port")]
+    pub pg_port: u16,
+    #[serde(default)]
+    pub pg_database: String,
+    #[serde(default = "default_ip_intel_pg_user")]
+    pub pg_user: String,
+    #[serde(default)]
+    pub pg_password: String,
+    #[serde(default = "default_ip_intel_ssl_mode")]
+    pub pg_ssl_mode: String,
+    #[serde(default = "default_ip_intel_timeout_sec")]
+    pub query_timeout_sec: u64,
+    #[serde(default = "default_ip_intel_cache_ttl_sec")]
+    pub cache_ttl_sec: u64,
+    #[serde(default = "default_ip_intel_max_prompt_ips")]
+    pub max_prompt_ips: usize,
+}
+
+fn default_ip_intel_mode() -> String {
+    "sidecar".into()
+}
+fn default_ip_intel_sidecar_url() -> String {
+    "http://127.0.0.1:8899".into()
+}
+fn default_ip_intel_pg_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_ip_intel_pg_port() -> u16 {
+    5433
+}
+fn default_ip_intel_pg_user() -> String {
+    "ip_intel_read_login".into()
+}
+fn default_ip_intel_ssl_mode() -> String {
+    "disable".into()
+}
+fn default_ip_intel_timeout_sec() -> u64 {
+    5
+}
+fn default_ip_intel_cache_ttl_sec() -> u64 {
+    300
+}
+fn default_ip_intel_max_prompt_ips() -> usize {
+    5
+}
+
+impl Default for IpIntelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_ip_intel_mode(),
+            sidecar_url: default_ip_intel_sidecar_url(),
+            pg_host: default_ip_intel_pg_host(),
+            pg_port: default_ip_intel_pg_port(),
+            pg_database: String::new(),
+            pg_user: default_ip_intel_pg_user(),
+            pg_password: String::new(),
+            pg_ssl_mode: default_ip_intel_ssl_mode(),
+            query_timeout_sec: default_ip_intel_timeout_sec(),
+            cache_ttl_sec: default_ip_intel_cache_ttl_sec(),
+            max_prompt_ips: default_ip_intel_max_prompt_ips(),
+        }
+    }
+}
+
+impl IpIntelConfig {
+    pub fn is_configured(&self) -> bool {
+        if self.mode.trim().eq_ignore_ascii_case("postgres") {
+            !self.pg_host.trim().is_empty()
+                && !self.pg_database.trim().is_empty()
+                && !self.pg_user.trim().is_empty()
+        } else {
+            !self.sidecar_url.trim().is_empty()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientIpIntelConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub sidecar_url: String,
+    pub pg_host: String,
+    pub pg_port: u16,
+    pub pg_database: String,
+    pub pg_user: String,
+    pub has_password: bool,
+    pub pg_ssl_mode: String,
+    pub query_timeout_sec: u64,
+    pub cache_ttl_sec: u64,
+    pub max_prompt_ips: usize,
+}
+
+impl From<&IpIntelConfig> for ClientIpIntelConfig {
+    fn from(c: &IpIntelConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            mode: c.mode.clone(),
+            sidecar_url: c.sidecar_url.clone(),
+            pg_host: c.pg_host.clone(),
+            pg_port: c.pg_port,
+            pg_database: c.pg_database.clone(),
+            pg_user: c.pg_user.clone(),
+            has_password: !c.pg_password.is_empty(),
+            pg_ssl_mode: c.pg_ssl_mode.clone(),
+            query_timeout_sec: c.query_timeout_sec,
+            cache_ttl_sec: c.cache_ttl_sec,
+            max_prompt_ips: c.max_prompt_ips,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpIntelSummary {
+    pub ip: String,
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default = "default_intel_unknown")]
+    pub verdict: String,
+    #[serde(default)]
+    pub composite_score: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuse_score: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt_malicious: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default)]
+    pub total_alert_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitre_tactics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints_targeted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_methods_used: Vec<String>,
+    #[serde(default)]
+    pub has_critical_outcome: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outcome_counts: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet24: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reputation_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reputation_checked_at: Option<String>,
+    #[serde(default = "default_intel_source")]
+    pub source: String,
+}
+
+fn default_intel_unknown() -> String {
+    "Unknown".into()
+}
+fn default_intel_source() -> String {
+    "neuropetra_sidecar".into()
+}
+
+impl IpIntelSummary {
+    pub fn is_risky(&self) -> bool {
+        if self
+            .reputation_source
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cdn_edge"))
+            && !self.has_critical_outcome
+            && self.composite_score < 40
+        {
+            return false;
+        }
+        self.composite_score >= 40
+            || self.has_critical_outcome
+            || matches!(
+                self.verdict.to_ascii_lowercase().as_str(),
+                "malicious" | "suspicious"
+            )
+    }
+
+    pub fn to_prompt_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ip".into(), Value::String(self.ip.clone()));
+        obj.insert("verdict".into(), Value::String(self.verdict.clone()));
+        obj.insert("score".into(), Value::from(self.composite_score));
+        if let Some(rs) = self
+            .reputation_source
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("reputation_source".into(), Value::String(rs.to_owned()));
+        }
+        if let Some(a) = self.abuse_score {
+            obj.insert("abuse_score".into(), Value::from(a));
+        }
+        if let Some(v) = self.vt_malicious {
+            obj.insert("vt_malicious".into(), Value::from(v));
+        }
+        if let Some(cc) = self.country_code.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("country".into(), Value::String(cc.to_owned()));
+        }
+        if let Some(isp) = self.isp.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("isp".into(), Value::String(isp.to_owned()));
+        }
+        if let Some(asn) = self.asn.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("asn".into(), Value::String(asn.to_owned()));
+        }
+        if self.total_alert_count > 0 {
+            obj.insert("total_alerts".into(), Value::from(self.total_alert_count));
+        }
+        if self.has_critical_outcome {
+            obj.insert("critical_outcome".into(), Value::Bool(true));
+        }
+        if !self.outcome_counts.is_empty() {
+            obj.insert(
+                "outcomes".into(),
+                serde_json::to_value(&self.outcome_counts).unwrap_or(Value::Null),
+            );
+        }
+        if !self.attack_types.is_empty() {
+            let top: Vec<String> = self.attack_types.iter().take(5).cloned().collect();
+            obj.insert("attack_types".into(), serde_json::json!(top));
+        }
+        if !self.mitre_tactics.is_empty() {
+            let top: Vec<String> = self.mitre_tactics.iter().take(5).cloned().collect();
+            obj.insert("mitre_tactics".into(), serde_json::json!(top));
+        }
+        if !self.target_hosts.is_empty() {
+            obj.insert(
+                "target_hosts_count".into(),
+                Value::from(self.target_hosts.len()),
+            );
+        }
+        if let Some(sub) = self.subnet24.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("subnet24".into(), Value::String(sub.to_owned()));
+        }
+        if !self.related_ips.is_empty() {
+            obj.insert(
+                "related_ips_count".into(),
+                Value::from(self.related_ips.len()),
+            );
+        }
+        if let Some(fs) = self.first_seen.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("first_seen".into(), Value::String(fs.to_owned()));
+        }
+        if let Some(ls) = self.last_seen.as_deref().filter(|s| !s.is_empty()) {
+            obj.insert("last_seen".into(), Value::String(ls.to_owned()));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
     #[serde(default)]
     pub worker_enabled: bool,
@@ -422,6 +737,8 @@ pub struct ServerConfig {
     pub wazuh: WazuhConfig,
     #[serde(default)]
     pub ollama: OllamaConfig,
+    #[serde(default)]
+    pub ip_intel: IpIntelConfig,
     #[serde(default = "default_exclusion_rules")]
     pub exclusion_rules: Vec<ExclusionRule>,
     #[serde(default)]
@@ -437,6 +754,7 @@ pub struct ClientServerConfig {
     pub known_tenants: Vec<String>,
     pub wazuh: ClientWazuhConfig,
     pub ollama: OllamaConfig,
+    pub ip_intel: ClientIpIntelConfig,
     pub exclusion_rules: Vec<ExclusionRule>,
     pub updated_at: Option<String>,
 }
@@ -450,6 +768,7 @@ impl From<&ServerConfig> for ClientServerConfig {
             known_tenants: c.known_tenants.clone(),
             wazuh: ClientWazuhConfig::from(&c.wazuh),
             ollama: c.ollama.clone(),
+            ip_intel: ClientIpIntelConfig::from(&c.ip_intel),
             exclusion_rules: c.exclusion_rules.clone(),
             updated_at: c.updated_at.clone(),
         }
@@ -495,10 +814,14 @@ pub struct TriageGroup {
     pub alert_count: usize,
     #[serde(default)]
     pub ai_reasoning: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ai_model: String,
     #[serde(default)]
     pub first_seen: Option<String>,
     #[serde(default)]
     pub last_seen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_intel: Vec<IpIntelSummary>,
     #[serde(default)]
     pub alerts: Vec<AlertWrapper>,
 }
@@ -723,6 +1046,10 @@ pub struct HandoffPayload {
     pub created_by: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_intel: Vec<IpIntelSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_intel_summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +1108,32 @@ pub struct Batch24hSnapshot {
     pub counts: VerdictCounts,
     pub tenants: Vec<String>,
     pub groups: Vec<TriageGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageOverviewResponse {
+    pub ok: bool,
+    pub worker_enabled: bool,
+    pub ai_enabled: bool,
+    pub worker_paused_at: Option<String>,
+    pub worker_status: WorkerStatusSnapshot,
+    pub counts: VerdictCounts,
+    pub batch24h_counts: VerdictCounts,
+    pub batch24h_running: bool,
+    pub tenants: Vec<String>,
+    pub history_count: usize,
+    pub exclusion_rules_count: usize,
+    pub enabled_exclusion_rules_count: usize,
+    pub evaluations_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDetailResponse {
+    pub ok: bool,
+    pub source: String,
+    pub group: TriageGroup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +1264,14 @@ pub struct CandidateBucket {
     pub tenant: String,
     pub rule_id: String,
     pub rule_desc: String,
+    pub rule_groups: Vec<String>,
+    pub decoders: Vec<String>,
+    pub locations: Vec<String>,
+    pub response_bytes: Vec<u64>,
+    pub first_seen: Option<String>,
+    pub last_seen: Option<String>,
+    pub first_seen_ms: Option<i64>,
+    pub last_seen_ms: Option<i64>,
     pub mitre: Option<Value>,
     pub max_rule_level: i64,
     pub normalized_path: String,
@@ -919,6 +1280,7 @@ pub struct CandidateBucket {
     pub source_ips: Vec<String>,
     pub alerts: Vec<AlertWrapper>,
     pub samples: Vec<CandidateSample>,
+    pub ip_intel: Vec<IpIntelSummary>,
     pub agent_keys: std::collections::HashSet<String>,
     pub ip_keys: std::collections::HashSet<String>,
     pub sample_keys: std::collections::HashSet<String>,
@@ -953,10 +1315,118 @@ pub struct LiveFeedQuery {
     pub scope: String,
     pub from: String,
     pub to: String,
-    pub size: usize,
+    pub size: Option<usize>,
     pub tenant: String,
     pub status: String,
     pub q: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvaluationEntry {
+    pub id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub group_id: String,
+    pub source: String,
+    pub tenant: String,
+    pub incident_title: String,
+    pub ai_model: String,
+    pub ai_verdict: String,
+    pub analyst_verdict: String,
+    pub is_correct: bool,
+    pub score: u8,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+    #[serde(default)]
+    pub alert_count: usize,
+    #[serde(default)]
+    pub ai_reasoning: String,
+    #[serde(default)]
+    pub evaluated_by: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiEvalQuery {
+    pub model: String,
+    pub tenant: String,
+    pub status: String,
+    pub q: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvalSummary {
+    pub total_evaluated: usize,
+    pub correct_count: usize,
+    pub incorrect_count: usize,
+    pub accuracy_pct: f64,
+    pub avg_score: f64,
+    pub tp_precision_pct: f64,
+    pub false_negative_count: usize,
+    pub false_positive_overcall_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvalModelRow {
+    pub model: String,
+    pub total: usize,
+    pub correct: usize,
+    pub incorrect: usize,
+    pub accuracy_pct: f64,
+    pub avg_score: f64,
+    pub false_negatives: usize,
+    pub false_positives: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvalConfusion {
+    pub tp_as_tp: usize,
+    pub tp_as_review: usize,
+    pub tp_as_fp: usize,
+    pub review_as_tp: usize,
+    pub review_as_review: usize,
+    pub review_as_fp: usize,
+    pub fp_as_tp: usize,
+    pub fp_as_review: usize,
+    pub fp_as_fp: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvalPendingGroup {
+    pub group_id: String,
+    pub source: String,
+    pub tenant: String,
+    pub incident_title: String,
+    pub ai_verdict: String,
+    pub ai_model: String,
+    pub max_rule_level: i64,
+    pub severity_label: String,
+    pub alert_count: usize,
+    pub rule_ids: Vec<String>,
+    pub ai_reasoning: String,
+    pub last_seen: Option<String>,
+    pub evaluated: bool,
+    pub existing_analyst_verdict: Option<String>,
+    pub existing_score: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiEvaluationsResponse {
+    pub ok: bool,
+    pub summary: AiEvalSummary,
+    pub by_model: Vec<AiEvalModelRow>,
+    pub confusion: AiEvalConfusion,
+    pub models: Vec<String>,
+    pub tenants: Vec<String>,
+    pub items: Vec<AiEvaluationEntry>,
+    pub pending_groups: Vec<AiEvalPendingGroup>,
 }
 
 #[derive(Debug, Clone, Default)]

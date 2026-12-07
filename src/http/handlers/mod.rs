@@ -2,6 +2,7 @@ pub mod assets;
 pub mod auth;
 pub mod triage_batch24h;
 pub mod triage_config;
+pub mod triage_evaluations;
 pub mod triage_exclusions;
 pub mod triage_groups;
 pub mod triage_history;
@@ -10,13 +11,23 @@ pub mod users;
 
 use std::collections::HashMap;
 
-use laravel::http::{Json, Request, Response, StatusCode};
+use laravel::http::{HeaderValue, Json, Request, Response, StatusCode, header};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::http::middleware::CurrentUser;
 use crate::services::auth_store::AuthUser;
 use crate::services::triage::models::AppError;
+
+fn with_no_store(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
 
 pub fn app_error_response(err: AppError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -29,15 +40,15 @@ pub fn app_error_response(err: AppError) -> Response {
     {
         obj.insert("code".into(), Value::String(code));
     }
-    Response::new((status, Json(body)))
+    with_no_store(Response::new((status, Json(body))))
 }
 
 pub fn json_ok<T: serde::Serialize>(data: T) -> Response {
-    Response::new((StatusCode::OK, Json(data)))
+    with_no_store(Response::new((StatusCode::OK, Json(data))))
 }
 
 pub fn json_created<T: serde::Serialize>(data: T) -> Response {
-    Response::new((StatusCode::CREATED, Json(data)))
+    with_no_store(Response::new((StatusCode::CREATED, Json(data))))
 }
 
 pub fn parse_json_value(request: &Request) -> Result<Value, AppError> {

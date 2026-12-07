@@ -73,6 +73,33 @@ pub struct ProvidenceConfig {
 
     #[env("PGPOOL_MAX", default = 10)]
     pub pg_pool_max: u32,
+
+    #[env(with = ip_intel_enabled_from_env, default = false)]
+    pub ip_intel_enabled: bool,
+
+    #[env(with = ip_intel_mode_from_env, default = "sidecar")]
+    pub ip_intel_mode: String,
+
+    #[env(with = ip_intel_sidecar_url_from_env, default = "http://127.0.0.1:8899")]
+    pub ip_intel_sidecar_url: String,
+
+    #[env(with = ip_intel_pg_host_from_env, default = "127.0.0.1")]
+    pub ip_intel_pg_host: String,
+
+    #[env(with = ip_intel_pg_port_from_env, default = 5433)]
+    pub ip_intel_pg_port: u16,
+
+    #[env(with = ip_intel_pg_database_from_env, default = "")]
+    pub ip_intel_pg_database: String,
+
+    #[env(with = ip_intel_pg_user_from_env, default = "ip_intel_read_login")]
+    pub ip_intel_pg_user: String,
+
+    #[env("IP_INTEL_PGPASSWORD", default = "")]
+    pub ip_intel_pg_password: String,
+
+    #[env(with = ip_intel_pg_ssl_mode_from_env, default = "disable")]
+    pub ip_intel_pg_ssl_mode: String,
 }
 
 pub fn parse_bool_str(val: &str) -> bool {
@@ -198,4 +225,60 @@ fn pg_user_from_env(env: &Env) -> Option<String> {
 
 fn pg_ssl_from_env(env: &Env) -> Option<bool> {
     env.get::<String>("PGSSL").map(|s| parse_bool_str(&s))
+}
+
+fn ip_intel_enabled_from_env(env: &Env) -> Option<bool> {
+    env.get::<String>("IP_INTEL_ENABLED")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| parse_bool_str(&s))
+}
+
+fn ip_intel_mode_from_env(env: &Env) -> Option<String> {
+    let raw = env.get::<String>("IP_INTEL_MODE")?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "sidecar" | "postgres" => Some(raw),
+        _ => None,
+    }
+}
+
+fn ip_intel_sidecar_url_from_env(env: &Env) -> Option<String> {
+    env.get::<String>("IP_INTEL_SIDECAR_URL")
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn ip_intel_pg_host_from_env(env: &Env) -> Option<String> {
+    env.get::<String>("IP_INTEL_PGHOST")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn ip_intel_pg_port_from_env(env: &Env) -> Option<u16> {
+    env.get::<String>("IP_INTEL_PGPORT")?
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+}
+
+fn ip_intel_pg_database_from_env(env: &Env) -> Option<String> {
+    env.get::<String>("IP_INTEL_PGDATABASE")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn ip_intel_pg_user_from_env(env: &Env) -> Option<String> {
+    env.get::<String>("IP_INTEL_PGUSER")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn ip_intel_pg_ssl_mode_from_env(env: &Env) -> Option<String> {
+    let raw = env.get::<String>("IP_INTEL_PGSSL")?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "disable" | "prefer" | "require" => Some(raw),
+        "true" | "1" | "yes" => Some("require".into()),
+        "false" | "0" | "no" => Some("disable".into()),
+        _ => None,
+    }
 }

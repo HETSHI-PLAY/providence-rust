@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use base64::Engine;
@@ -286,14 +287,135 @@ pub async fn query_wazuh_alerts(
     } else {
         "desc"
     };
-    let size = params.size.clamp(1, 1000);
-    let body = json!({
-        "size": size,
-        "track_total_hits": true,
-        "sort": [{ "@timestamp": { "order": order } }],
-        "query": { "bool": { "filter": filter } }
-    });
+    const WAZUH_PAGE_CHUNK: usize = 1000;
+    let unlimited = params.size == 0;
+    let target = if unlimited { usize::MAX } else { params.size };
+    let url = build_wazuh_index_url(&w.url, &w.index_pattern, "/_search");
+    let auth = build_auth_header(w);
 
+    let mut total_hits: Option<usize> = None;
+    let mut hits = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut search_after: Option<Vec<Value>> = None;
+
+    loop {
+        let page_limit = if unlimited {
+            WAZUH_PAGE_CHUNK
+        } else {
+            target.saturating_sub(hits.len()).min(WAZUH_PAGE_CHUNK)
+        };
+        if page_limit == 0 {
+            break;
+        }
+
+        let mut body = json!({
+            "size": page_limit,
+            "track_total_hits": true,
+            "sort": [
+                { "@timestamp": { "order": order } },
+                { "_id": { "order": order } }
+            ],
+            "query": { "bool": { "filter": filter } }
+        });
+        if let Some(ref sa) = search_after
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("search_after".into(), Value::Array(sa.clone()));
+        }
+
+        let (_, resp_json, _) = request_json(
+            &url,
+            reqwest::Method::POST,
+            auth.as_deref(),
+            w.allow_self_signed,
+            25_000,
+            Some(&body),
+        )
+        .await?;
+
+        let raw_hits = resp_json
+            .as_ref()
+            .and_then(|j| j.get("hits"))
+            .and_then(|h| h.get("hits"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if total_hits.is_none() {
+            total_hits = resp_json
+                .as_ref()
+                .and_then(|j| j.get("hits"))
+                .and_then(|h| h.get("total"))
+                .and_then(|t| t.as_u64().or_else(|| t.get("value").and_then(Value::as_u64)))
+                .map(|n| n as usize);
+        }
+
+        let raw_len = raw_hits.len();
+        if raw_len == 0 {
+            break;
+        }
+
+        let next_cursor = raw_hits
+            .last()
+            .and_then(|h| h.get("sort"))
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .cloned();
+
+        let mut added_in_page = 0usize;
+        for hit in raw_hits {
+            let src = hit.get("_source").cloned().unwrap_or_else(|| json!({}));
+            let alert_id = hit
+                .get("_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| src.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .unwrap_or_else(|| random_hex(8));
+            if seen_ids.insert(alert_id.clone()) {
+                hits.push(AlertWrapper {
+                    alert_id,
+                    raw_wazuh_alert: src,
+                });
+                added_in_page += 1;
+            }
+            if !unlimited && hits.len() >= target {
+                break;
+            }
+        }
+
+        if (!unlimited && hits.len() >= target) || raw_len < page_limit || added_in_page == 0 {
+            break;
+        }
+        match next_cursor {
+            Some(sa) => search_after = Some(sa),
+            None => break,
+        }
+    }
+
+    let total_hits = total_hits.unwrap_or(hits.len());
+    Ok(QueryWazuhResult { total_hits, hits })
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredWazuhAgents {
+    pub raw_alerts: Vec<Value>,
+    pub direct_tenants: Vec<String>,
+    pub group_labels: Vec<String>,
+    pub agent_names: Vec<String>,
+}
+
+pub async fn discover_wazuh_tenants(w: &WazuhConfig) -> Result<DiscoveredWazuhAgents, AppError> {
+    if w.url.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "Wazuh Indexer URL belum dikonfigurasi.",
+        ));
+    }
+
+    let body = json!({
+        "size": 300,
+        "sort": [{ "@timestamp": { "order": "desc" } }],
+        "_source": ["agent.name", "agent.labels"]
+    });
     let url = build_wazuh_index_url(&w.url, &w.index_pattern, "/_search");
     let auth = build_auth_header(w);
     let (_, resp_json, _) = request_json(
@@ -301,7 +423,7 @@ pub async fn query_wazuh_alerts(
         reqwest::Method::POST,
         auth.as_deref(),
         w.allow_self_signed,
-        25_000,
+        15_000,
         Some(&body),
     )
     .await?;
@@ -314,32 +436,57 @@ pub async fn query_wazuh_alerts(
         .cloned()
         .unwrap_or_default();
 
-    let total_hits = resp_json
-        .as_ref()
-        .and_then(|j| j.get("hits"))
-        .and_then(|h| h.get("total"))
-        .and_then(|t| t.as_u64().or_else(|| t.get("value").and_then(Value::as_u64)))
-        .map(|n| n as usize)
-        .unwrap_or(raw_hits.len());
+    let mut raw_alerts = Vec::with_capacity(raw_hits.len());
+    let mut direct_tenants = Vec::new();
+    let mut group_labels = Vec::new();
+    let mut agent_names = Vec::new();
 
-    let hits = raw_hits
-        .into_iter()
-        .map(|hit| {
-            let src = hit.get("_source").cloned().unwrap_or_else(|| json!({}));
-            let alert_id = hit
-                .get("_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| src.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
-                .unwrap_or_else(|| random_hex(8));
-            AlertWrapper {
-                alert_id,
-                raw_wazuh_alert: src,
+    for hit in raw_hits {
+        let src = hit.get("_source").cloned().unwrap_or_else(|| json!({}));
+        let agent = src.get("agent").and_then(Value::as_object);
+        let labels = agent.and_then(|a| a.get("labels")).and_then(Value::as_object);
+
+        if let Some(t) = labels
+            .and_then(|l| l.get("tenant"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "unassigned")
+            && !direct_tenants.contains(&t)
+        {
+            direct_tenants.push(t);
+        }
+
+        if let Some(g) = labels
+            .and_then(|l| l.get("group"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "default" && s != "unassigned")
+            && !group_labels.contains(&g)
+        {
+            group_labels.push(g);
+        }
+
+        if let Some(name) = agent
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let name_owned = name.to_owned();
+            if !agent_names.contains(&name_owned) {
+                agent_names.push(name_owned);
             }
-        })
-        .collect();
+        }
 
-    Ok(QueryWazuhResult { total_hits, hits })
+        raw_alerts.push(src);
+    }
+
+    Ok(DiscoveredWazuhAgents {
+        raw_alerts,
+        direct_tenants,
+        group_labels,
+        agent_names,
+    })
 }
 
 pub async fn fetch_wazuh_by_ids(

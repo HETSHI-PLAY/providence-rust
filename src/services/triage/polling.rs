@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
+use tokio::sync::{RwLock, watch};
 
 use crate::services::exclusions::{extract_alert_timestamp, json_str};
-use crate::services::ollama_client::{OllamaClient, severity_label};
+use crate::services::ip_intel_client::IpIntelClient;
+use crate::services::ollama_client::{MicroBatchOptions, OllamaClient, severity_label};
 use crate::services::triage::grouping::{make_group_id, recompute_group_metadata};
 use crate::services::triage::models::{
-    AiTriageItem, AlertWrapper, CandidateBucket, OllamaConfig, PollWindow, TriageBuckets,
-    TriageGroup, VALID_VERDICTS, format_ms_iso, parse_iso_ms,
+    AiTriageItem, AlertWrapper, CandidateBucket, IpIntelSummary, PollWindow, ServerConfig,
+    TriageBuckets, TriageGroup, VALID_VERDICTS, format_ms_iso, parse_iso_ms,
 };
 
 pub fn poll_range_ms(range: &str) -> Option<i64> {
@@ -67,6 +69,7 @@ pub fn build_group_from_candidate(
     ai: Option<&AiTriageItem>,
     ai_enabled: bool,
     err_reason: Option<&str>,
+    ai_model: Option<&str>,
 ) -> TriageGroup {
     let path_part = if cand.normalized_path.is_empty() {
         "none"
@@ -144,17 +147,51 @@ pub fn build_group_from_candidate(
         rule_ids: Vec::new(),
         alert_count: cand.alerts.len(),
         ai_reasoning,
+        ai_model: if !unanalyzed {
+            ai_model.unwrap_or("").trim().to_owned()
+        } else {
+            String::new()
+        },
         first_seen: None,
         last_seen: None,
+        ip_intel: cand.ip_intel.clone(),
         alerts: cand.alerts.clone(),
     };
     recompute_group_metadata(&mut group);
     group
 }
 
+#[derive(Clone)]
+pub struct CancelSignal {
+    rx: watch::Receiver<u64>,
+    expected: u64,
+}
+
+impl CancelSignal {
+    pub fn new(rx: watch::Receiver<u64>, expected: u64) -> Self {
+        Self { rx, expected }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow() != self.expected
+    }
+
+    pub async fn cancelled(&mut self) {
+        let _ = self.rx.wait_for(|v| *v != self.expected).await;
+    }
+}
+
+async fn wait_cancel(cancel: &mut Option<CancelSignal>) {
+    match cancel {
+        Some(sig) => sig.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AiChunkProgress {
     pub active_tenant: String,
+    pub active_model: String,
     pub processed_chunks: usize,
     pub total_chunks: usize,
     pub analyzed_count: usize,
@@ -167,39 +204,125 @@ pub struct AiBatchRunOutput {
     pub analyzed_count: usize,
     pub chunk_errors: HashMap<String, String>,
     pub total_chunks: usize,
+    pub cancelled: bool,
+}
+
+pub struct TenantAiRunInput<'a> {
+    pub ollama: &'a OllamaClient,
+    pub ip_intel_client: &'a IpIntelClient,
+    pub config_lock: &'a RwLock<ServerConfig>,
+    pub force_ai: bool,
+    pub by_tenant_buckets: &'a TriageBuckets,
+    pub existing_groups: &'a [TriageGroup],
+    pub cancel: Option<CancelSignal>,
 }
 
 pub async fn run_ai_on_tenant_buckets<F, Fut>(
-    ollama: &OllamaClient,
-    ollama_cfg: &OllamaConfig,
-    ai_enabled: bool,
-    by_tenant_buckets: &TriageBuckets,
-    existing_groups: &[TriageGroup],
+    input: TenantAiRunInput<'_>,
     mut on_progress: F,
 ) -> AiBatchRunOutput
 where
     F: FnMut(AiChunkProgress) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let batch_size = ollama_cfg.micro_batch_size.clamp(1, 20);
+    let TenantAiRunInput {
+        ollama,
+        ip_intel_client,
+        config_lock,
+        force_ai,
+        by_tenant_buckets,
+        existing_groups,
+        cancel,
+    } = input;
+    let mut cancel_opt = cancel;
+
+    if cancel_opt.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return AiBatchRunOutput {
+            groups: Vec::new(),
+            analyzed_count: 0,
+            chunk_errors: HashMap::new(),
+            total_chunks: 0,
+            cancelled: true,
+        };
+    }
+
+    let (init_ai_enabled, init_batch_size, init_ip_intel_cfg) = {
+        let cfg = config_lock.read().await;
+        (
+            force_ai || cfg.ai_enabled,
+            cfg.ollama.micro_batch_size.clamp(1, 30),
+            cfg.ip_intel.clone(),
+        )
+    };
+
+    let all_ips: Vec<String> = by_tenant_buckets
+        .values()
+        .flat_map(|m| m.values())
+        .flat_map(|c| c.source_ips.iter().cloned())
+        .collect();
+    let intel_map = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel_opt) => {
+            return AiBatchRunOutput {
+                groups: Vec::new(),
+                analyzed_count: 0,
+                chunk_errors: HashMap::new(),
+                total_chunks: 0,
+                cancelled: true,
+            };
+        }
+        res = ip_intel_client.lookup_ips(&init_ip_intel_cfg, &all_ips) => res,
+    };
 
     // Prepare sorted tenant list and per-tenant sorted candidate slices so chunks are deterministic.
-    let mut tenant_work: Vec<(String, Vec<CandidateBucket>, usize)> = Vec::new();
-    let mut total_chunks = 0usize;
+    let mut tenant_work: Vec<(String, Vec<CandidateBucket>)> = Vec::new();
 
     for (tenant, bucket_map) in by_tenant_buckets {
         if bucket_map.is_empty() {
             continue;
         }
-        let mut cands: Vec<CandidateBucket> = bucket_map.values().cloned().collect();
-        cands.sort_by(|a, b| a.candidate_id.cmp(&b.candidate_id));
-        let chunks = if ai_enabled {
-            cands.len().div_ceil(batch_size)
-        } else {
-            0
-        };
-        total_chunks += chunks;
-        tenant_work.push((tenant.clone(), cands, chunks));
+        let mut cands: Vec<CandidateBucket> = bucket_map
+            .values()
+            .cloned()
+            .map(|mut c| {
+                if !intel_map.is_empty() {
+                    let mut attached: Vec<IpIntelSummary> = c
+                        .source_ips
+                        .iter()
+                        .filter_map(|ip| intel_map.get(ip).cloned())
+                        .collect();
+                    attached.sort_by(|a, b| {
+                        b.composite_score
+                            .cmp(&a.composite_score)
+                            .then_with(|| a.ip.cmp(&b.ip))
+                    });
+                    c.ip_intel = attached;
+                }
+                c
+            })
+            .collect();
+        // Sort candidates by incident locality (source IP or host/agent, 30m time bucket, rule group)
+        // so related multi-rule alerts travel together in the same micro-batch.
+        cands.sort_by_key(|c| {
+            let locality = if let Some(ip) = c.source_ips.first() {
+                format!("ip:{ip}")
+            } else if let Some(ag) = c.agents.first() {
+                format!("agent:{}", ag.name.to_ascii_lowercase())
+            } else {
+                "misc".to_owned()
+            };
+            let bucket_30m = c.first_seen_ms.unwrap_or(0) / 1_800_000;
+            let primary_group = c.rule_groups.first().cloned().unwrap_or_default();
+            (
+                locality,
+                bucket_30m,
+                primary_group,
+                c.rule_id.clone(),
+                c.normalized_path.clone(),
+                c.candidate_id.clone(),
+            )
+        });
+        tenant_work.push((tenant.clone(), cands));
     }
 
     let mut existing_keys_by_tenant: HashMap<String, Vec<String>> = HashMap::new();
@@ -217,10 +340,10 @@ where
     let mut processed_chunks = 0usize;
     let mut analyzed_count = 0usize;
 
-    if !ai_enabled {
-        for (_tenant, cands, _) in tenant_work {
+    if !init_ai_enabled {
+        for (_tenant, cands) in tenant_work {
             for cand in &cands {
-                out_groups.push(build_group_from_candidate(cand, None, false, None));
+                out_groups.push(build_group_from_candidate(cand, None, false, None, None));
             }
         }
         return AiBatchRunOutput {
@@ -228,18 +351,79 @@ where
             analyzed_count: 0,
             chunk_errors,
             total_chunks: 0,
+            cancelled: false,
         };
     }
 
-    for (tenant, cands, _) in tenant_work {
+    let mut total_chunks: usize = tenant_work
+        .iter()
+        .map(|(_, cands)| cands.len().div_ceil(init_batch_size))
+        .sum();
+    let mut cancelled = false;
+
+    'tenants: for t_idx in 0..tenant_work.len() {
+        if cancel_opt.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            cancelled = true;
+            break;
+        }
+        let (ref tenant, ref cands) = tenant_work[t_idx];
         let mut existing_keys = existing_keys_by_tenant
-            .get(&tenant)
+            .get(tenant)
             .cloned()
             .unwrap_or_default();
 
-        for chunk in cands.chunks(batch_size) {
+        let mut cursor = 0usize;
+        while cursor < cands.len() {
+            if cancel_opt.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                cancelled = true;
+                break 'tenants;
+            }
+            // Re-read config before every micro-batch so saved changes apply live mid-run.
+            let (live_ai_enabled, live_ollama_cfg, live_max_prompt_ips) = {
+                let cfg = config_lock.read().await;
+                (
+                    force_ai || cfg.ai_enabled,
+                    cfg.ollama.clone(),
+                    cfg.ip_intel.max_prompt_ips,
+                )
+            };
+            let chunk_size = live_ollama_cfg.micro_batch_size.clamp(1, 30);
+            let end = (cursor + chunk_size).min(cands.len());
+            let chunk = &cands[cursor..end];
+            cursor = end;
+
+            let rem_cur = (cands.len() - end).div_ceil(chunk_size);
+            let rem_other: usize = tenant_work[t_idx + 1..]
+                .iter()
+                .map(|(_, tc)| tc.len().div_ceil(chunk_size))
+                .sum();
+            total_chunks = processed_chunks + 1 + rem_cur + rem_other;
+
+            if !live_ai_enabled {
+                for cand in chunk {
+                    out_groups.push(build_group_from_candidate(cand, None, false, None, None));
+                }
+                processed_chunks += 1;
+                on_progress(AiChunkProgress {
+                    active_tenant: tenant.clone(),
+                    active_model: live_ollama_cfg.model.clone(),
+                    processed_chunks,
+                    total_chunks,
+                    analyzed_count,
+                    phase_message: format!(
+                        "AI dinonaktifkan — melewati batch {}/{} untuk tenant {}.",
+                        processed_chunks,
+                        total_chunks.max(1),
+                        tenant
+                    ),
+                })
+                .await;
+                continue;
+            }
+
             on_progress(AiChunkProgress {
                 active_tenant: tenant.clone(),
+                active_model: live_ollama_cfg.model.clone(),
                 processed_chunks,
                 total_chunks,
                 analyzed_count,
@@ -252,21 +436,40 @@ where
             })
             .await;
 
-            let ai_map = ollama
-                .run_micro_batch(
-                    ollama_cfg,
-                    &tenant,
+            let ai_map = tokio::select! {
+                biased;
+                _ = wait_cancel(&mut cancel_opt) => {
+                    cancelled = true;
+                    break 'tenants;
+                }
+                res = ollama.run_micro_batch(
+                    &live_ollama_cfg,
+                    tenant,
                     chunk,
                     &existing_keys,
                     &mut chunk_errors,
-                    0,
-                )
-                .await;
+                    MicroBatchOptions {
+                        depth: 0,
+                        max_prompt_ips: live_max_prompt_ips,
+                    },
+                ) => res,
+            };
+
+            if cancel_opt.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                cancelled = true;
+                break 'tenants;
+            }
 
             for cand in chunk {
                 let ai_item = ai_map.get(&cand.candidate_id);
                 let err_reason = chunk_errors.get(&cand.candidate_id).map(String::as_str);
-                let grp = build_group_from_candidate(cand, ai_item, true, err_reason);
+                let grp = build_group_from_candidate(
+                    cand,
+                    ai_item,
+                    true,
+                    err_reason,
+                    Some(&live_ollama_cfg.model),
+                );
                 if !grp.unanalyzed {
                     analyzed_count += grp.alert_count;
                     if !existing_keys.contains(&grp.group_key) {
@@ -279,6 +482,7 @@ where
             processed_chunks += 1;
             on_progress(AiChunkProgress {
                 active_tenant: tenant.clone(),
+                active_model: live_ollama_cfg.model,
                 processed_chunks,
                 total_chunks,
                 analyzed_count,
@@ -298,6 +502,7 @@ where
         analyzed_count,
         chunk_errors,
         total_chunks,
+        cancelled,
     }
 }
 

@@ -5,11 +5,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use app::services::exclusions::evaluate_exclusions;
-use app::services::triage::models::{ExclusionRule, MAX_ALERTS_PER_CASE, format_ms_iso, now_ms, parse_iso_ms};
+use app::services::ip_intel_client::parse_ip_intel_record;
+use app::services::triage::TriageEngine;
+use app::services::triage::models::{
+    ExclusionRule, MAX_ALERTS_PER_CASE, format_ms_iso, now_ms, parse_iso_ms,
+};
 use app::testing::create_with_data_dir;
 use laravel::axum::{
     Json as AxumJson, Router,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -82,6 +86,7 @@ struct MockOllamaState {
     requests: Arc<Mutex<Vec<Value>>>,
     tags_status: Arc<AtomicUsize>,
     models: Arc<Mutex<Vec<String>>>,
+    custom_exclusion_rules: Arc<Mutex<Option<Vec<Value>>>>,
 }
 
 impl MockOllamaState {
@@ -94,6 +99,7 @@ impl MockOllamaState {
                 "hf.co/Triago/NVIDIA-Nemotron-Nano-12B-v2-Q8_0-GGUF:Q8_0".to_owned(),
                 "qwen2.5:7b".to_owned(),
             ])),
+            custom_exclusion_rules: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -229,7 +235,13 @@ fn filter_wazuh_hits(hits: &[Value], query_body: &Value) -> Vec<Value> {
             .and_then(Value::as_str)
             .and_then(parse_iso_ms)
             .unwrap_or(0);
-        if asc { ta.cmp(&tb) } else { tb.cmp(&ta) }
+        let ida = a.get("_id").and_then(Value::as_str).unwrap_or("");
+        let idb = b.get("_id").and_then(Value::as_str).unwrap_or("");
+        if asc {
+            ta.cmp(&tb).then_with(|| ida.cmp(idb))
+        } else {
+            tb.cmp(&ta).then_with(|| idb.cmp(ida))
+        }
     });
     matched
 }
@@ -279,10 +291,56 @@ async fn start_mock_wazuh() -> (String, MockWazuhState) {
                 |State(st): State<MockWazuhState>, body: AxumJson<Value>| async move {
                     st.search_requests.lock().await.push(body.0.clone());
                     let hits = st.hits.lock().await;
-                    let matched = filter_wazuh_hits(&hits, &body.0);
-                    let total = matched.len();
+                    let st_matched = filter_wazuh_hits(&hits, &body.0);
+                    let total = st_matched.len();
+                    let asc = body
+                        .0
+                        .get("sort")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|o| o.get("@timestamp"))
+                        .and_then(|t| t.get("order"))
+                        .and_then(Value::as_str)
+                        == Some("asc");
+                    let search_after = body.0.get("search_after").and_then(Value::as_array).cloned();
+                    let filtered_cursor = st_matched.into_iter().filter(|h| {
+                        let Some(ref sa) = search_after else {
+                            return true;
+                        };
+                        let sa_ts = sa.first().and_then(Value::as_i64).unwrap_or(0);
+                        let sa_id = sa.get(1).and_then(Value::as_str).unwrap_or("");
+                        let h_ts = h
+                            .pointer("/_source/@timestamp")
+                            .and_then(Value::as_str)
+                            .and_then(parse_iso_ms)
+                            .unwrap_or(0);
+                        let h_id = h.get("_id").and_then(Value::as_str).unwrap_or("");
+                        if asc {
+                            (h_ts, h_id) > (sa_ts, sa_id)
+                        } else {
+                            (h_ts, h_id) < (sa_ts, sa_id)
+                        }
+                    });
                     let size = body.0.get("size").and_then(Value::as_u64).unwrap_or(500) as usize;
-                    let sliced: Vec<Value> = matched.into_iter().take(size).collect();
+                    let sliced: Vec<Value> = filtered_cursor
+                        .take(size)
+                        .map(|mut h| {
+                            let h_ts = h
+                                .pointer("/_source/@timestamp")
+                                .and_then(Value::as_str)
+                                .and_then(parse_iso_ms)
+                                .unwrap_or(0);
+                            let h_id = h
+                                .get("_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            if let Some(obj) = h.as_object_mut() {
+                                obj.insert("sort".into(), json!([h_ts, h_id]));
+                            }
+                            h
+                        })
+                        .collect();
                     (
                         StatusCode::OK,
                         AxumJson(json!({
@@ -414,21 +472,23 @@ async fn start_mock_ollama() -> (String, MockOllamaState) {
                             .pointer("/format/properties/rules")
                             .is_some()
                     {
+                        let custom_rules = st.custom_exclusion_rules.lock().await.clone();
+                        let rules = custom_rules.unwrap_or_else(|| {
+                            vec![json!({
+                                "target": "path",
+                                "mode": "wildcard",
+                                "pattern": "/apps/*/heartbeat",
+                                "ruleIds": ["31101"],
+                                "httpStatuses": ["404"],
+                                "srcIps": [],
+                                "userAgent": "",
+                                "referer": "",
+                                "note": "AI Suggested heartbeat rule"
+                            })]
+                        });
                         let content = json!({
                             "reasoning": "Saran AI berbasis pola noise path dan user-agent berulang.",
-                            "rules": [
-                                {
-                                    "target": "path",
-                                    "mode": "wildcard",
-                                    "pattern": "/apps/*/heartbeat",
-                                    "ruleIds": ["31101"],
-                                    "httpStatuses": ["404"],
-                                    "srcIps": [],
-                                    "userAgent": "",
-                                    "referer": "",
-                                    "note": "AI Suggested heartbeat rule"
-                                }
-                            ]
+                            "rules": rules,
                         })
                         .to_string();
                         return (
@@ -1396,4 +1456,1557 @@ async fn scenario_21_22_23_24_toggles_reanalyze_catchup_resilience_and_diptera_c
     let txt = cfg_js.text();
     assert!(txt.contains("http://diptera.example:8787"));
     assert!(txt.contains("sgu"));
+}
+
+#[laravel::test]
+async fn scenario_25_resolve_tenants_from_wazuh_and_reassign_groups() {
+    let dir = TempDirGuard::new("s25");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, _ollama) = start_mock_ollama().await;
+
+    let now_val = now_ms();
+    // Poll an alert whose agent.name starts with "newcampus-" before "newcampus" is in knownTenants
+    wazuh
+        .set_hits(vec![make_hit(
+            "rt-1",
+            &format_ms_iso(now_val - 20_000),
+            None,
+            "newcampus-web-01",
+            "31101",
+            10,
+            "Probe on unassigned host",
+            "/.env",
+            "8.8.8.1",
+            "404",
+            "sqlmap",
+            "GET /.env",
+        )])
+        .await;
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    configure_app_mocks(&app, &wazuh_url, &ollama_url).await;
+
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let pre_q = app.get("/api/triage/queue").await;
+    pre_q.assert_ok();
+    assert_eq!(pre_q.json()["groups"][0]["tenant_mapped"], "unassigned");
+
+    // Now Wazuh Indexer has alerts with direct tenant label "newcampus" and group label "alphaorg"
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "rt-2",
+                &format_ms_iso(now_val - 10_000),
+                Some("newcampus"),
+                "newcampus-web-01",
+                "31101",
+                10,
+                "Labeled tenant",
+                "/health",
+                "8.8.8.2",
+                "200",
+                "Mozilla",
+                "ok",
+            ),
+            json!({
+                "_id": "rt-3",
+                "_source": {
+                    "@timestamp": format_ms_iso(now_val - 5_000),
+                    "agent": { "id": "009", "name": "alpha-node-1", "labels": { "group": "alphaorg" } },
+                    "rule": { "id": "31102", "level": 9, "description": "Group labeled" },
+                    "data": { "srcip": "8.8.8.3", "url": "/ping", "http_status": "200" },
+                    "full_log": "ping"
+                }
+            }),
+        ])
+        .await;
+
+    let res = app
+        .post("/api/triage/resolve-tenants")
+        .json(json!({}))
+        .await;
+    res.assert_ok();
+    let j = res.json();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["wazuhChecked"], true);
+    let known: Vec<String> = j["knownTenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(known.contains(&"newcampus".to_owned()), "missing newcampus: {known:?}");
+    assert!(known.contains(&"alphaorg".to_owned()), "missing alphaorg: {known:?}");
+    assert_eq!(j["reassignedGroups"], 1);
+
+    let post_q = app.get("/api/triage/queue").await;
+    post_q.assert_ok();
+    assert_eq!(post_q.json()["groups"][0]["tenant_mapped"], "newcampus");
+}
+
+#[laravel::test]
+async fn scenario_26_ip_intel_config_ai_triage_exclusion_guard_and_handoff() {
+    let dir = TempDirGuard::new("s26");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    configure_app_mocks(&app, &wazuh_url, &ollama_url).await;
+
+    // Bind a closed local port so IP Intel PG test fails cleanly without network egress
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    // 1. Save ipIntel config (postgres mode), verify password redaction & preservation on subsequent update
+    let save_res = app
+        .post("/api/triage/config")
+        .json(json!({
+            "ipIntel": {
+                "enabled": true,
+                "mode": "postgres",
+                "pgHost": "127.0.0.1",
+                "pgPort": closed_port,
+                "pgDatabase": "ip_intel",
+                "pgUser": "ip_intel_read_login",
+                "pgPassword": "super-secret-pg-password",
+                "pgSslMode": "disable",
+                "queryTimeoutSec": 2,
+                "cacheTtlSec": 300,
+                "maxPromptIps": 5
+            }
+        }))
+        .await;
+    save_res.assert_ok();
+    let cfg_json = app.get("/api/triage/config").await;
+    cfg_json.assert_ok();
+    let ip_cfg = &cfg_json.json()["config"]["ipIntel"];
+    assert_eq!(ip_cfg["enabled"], true);
+    assert_eq!(ip_cfg["mode"], "postgres");
+    assert_eq!(ip_cfg["pgHost"], "127.0.0.1");
+    assert_eq!(ip_cfg["pgPort"], closed_port);
+    assert_eq!(ip_cfg["pgDatabase"], "ip_intel");
+    assert_eq!(ip_cfg["pgUser"], "ip_intel_read_login");
+    assert_eq!(ip_cfg["hasPassword"], true);
+    assert!(ip_cfg.get("pgPassword").is_none());
+
+    // Update without pgPassword preserves hasPassword == true
+    let save_res2 = app
+        .post("/api/triage/config")
+        .json(json!({
+            "ipIntel": {
+                "cacheTtlSec": 600
+            }
+        }))
+        .await;
+    save_res2.assert_ok();
+    assert_eq!(save_res2.json()["config"]["ipIntel"]["hasPassword"], true);
+    assert_eq!(save_res2.json()["config"]["ipIntel"]["cacheTtlSec"], 600);
+
+    // 2. test-ip-intel on unreachable port returns clean 4xx error JSON (not 500 panic)
+    let test_pg = app
+        .post("/api/triage/test-ip-intel")
+        .json(json!({ "ipIntel": { "pgPort": closed_port } }))
+        .await;
+    assert!(
+        matches!(test_pg.status().as_u16(), 400 | 504),
+        "expected 400 or 504, got {}",
+        test_pg.status()
+    );
+    assert!(test_pg.json()["error"].as_str().is_some());
+
+    // 3. Prime IP Intel cache with a Malicious IP having critical outcome + fail-open for uncached IP
+    let engine = app.resolve::<Arc<TriageEngine>>().await;
+    let mut outcomes = std::collections::BTreeMap::new();
+    outcomes.insert("success".to_owned(), 2);
+    outcomes.insert("blocked".to_owned(), 15);
+    let cache_doc = json!({
+        "country_code": "NL",
+        "isp": "EvilVPS Hosting",
+        "asn": "AS99999",
+        "abuse_score": 95,
+        "vt_malicious": 7,
+        "total_alert_count": 48,
+        "first_seen": "2026-12-01T00:00:00Z",
+        "last_seen": "2026-12-03T10:00:00Z",
+        "attack_types": ["sqli", "env_probe"],
+        "mitre_tactics": ["T1190", "T1595"],
+        "target_hosts": ["web-01", "api-02"]
+    });
+    let summary = parse_ip_intel_record(
+        "203.0.113.45",
+        Some(&cache_doc),
+        None,
+        outcomes,
+        vec!["203.0.113.99".to_owned()],
+    );
+    assert_eq!(summary.verdict, "Malicious");
+    assert!(summary.has_critical_outcome);
+    assert!(summary.composite_score >= 75);
+    assert_eq!(summary.subnet24.as_deref(), Some("203.0.113.0/24"));
+    engine.prime_ip_intel_cache(vec![summary]).await;
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "ipi-1",
+                &format_ms_iso(now_val - 20_000),
+                Some("wicida"),
+                "w-web-01",
+                "31103",
+                12,
+                "SQL Injection attempt",
+                "/api/v1/login?id=1 UNION SELECT",
+                "203.0.113.45",
+                "500",
+                "sqlmap",
+                "UNION SELECT 1,2,3",
+            ),
+            make_hit(
+                "ipi-uncached",
+                &format_ms_iso(now_val - 10_000),
+                Some("wicida"),
+                "w-web-02",
+                "31101",
+                8,
+                "Normal 404 from uncached IP",
+                "/apps/form/missing",
+                "198.51.100.77",
+                "404",
+                "Mozilla/5.0",
+                "GET /apps/form/missing",
+            ),
+        ])
+        .await;
+
+    ollama.requests.lock().await.clear();
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+
+    // Verify Ollama micro-batch prompt received ip_intel enrichment
+    let recorded_reqs = ollama.requests.lock().await.clone();
+    assert!(!recorded_reqs.is_empty());
+    let prompt_str = recorded_reqs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(prompt_str.contains("ip_intel"), "prompt missing ip_intel: {prompt_str}");
+    assert!(prompt_str.contains("EvilVPS Hosting"), "prompt missing ISP: {prompt_str}");
+    assert!(prompt_str.contains("203.0.113.0/24"), "prompt missing subnet24: {prompt_str}");
+    assert!(prompt_str.contains("critical_outcome"), "prompt missing critical_outcome: {prompt_str}");
+
+    // Verify queue group stores ip_intel and uncached IP failed open cleanly
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(groups.len(), 2);
+    let malicious_grp = groups
+        .iter()
+        .find(|g| g["source_ips"].as_array().unwrap().iter().any(|ip| ip == "203.0.113.45"))
+        .expect("missing malicious group");
+    assert_eq!(malicious_grp["ip_intel"][0]["isp"], "EvilVPS Hosting");
+    assert_eq!(malicious_grp["ip_intel"][0]["verdict"], "Malicious");
+    assert_eq!(malicious_grp["ip_intel"][0]["hasCriticalOutcome"], true);
+    let malicious_gid = malicious_grp["group_id"].as_str().unwrap().to_owned();
+
+    // 4. AI Exclusion Suggest: prompt gets IP Intel & guard blocks risky src_ip exclusion
+    *ollama.custom_exclusion_rules.lock().await = Some(vec![
+        json!({
+            "tenant": "wicida",
+            "target": "src_ip",
+            "mode": "wildcard",
+            "pattern": "203.0.113.45",
+            "ruleIds": ["31101"],
+            "note": "Should be blocked by IP Intel guard"
+        }),
+        json!({
+            "tenant": "wicida",
+            "target": "path",
+            "mode": "wildcard",
+            "pattern": "/api/v1/login*",
+            "ruleIds": ["31101"],
+            "httpStatuses": ["500"],
+            "srcIps": ["203.0.113.45", "10.0.0.1"],
+            "note": "Safe path with risky IP stripped"
+        }),
+    ]);
+    ollama.requests.lock().await.clear();
+    let ex_sug = app
+        .post("/api/triage/exclusions/ai-suggest")
+        .json(json!({ "isQueue": true, "groupId": malicious_gid }))
+        .await;
+    ex_sug.assert_ok();
+    let sug_reqs = ollama.requests.lock().await.clone();
+    let sug_prompt = sug_reqs[0].to_string();
+    assert!(sug_prompt.contains("EvilVPS Hosting"), "exclusion prompt missing IP Intel: {sug_prompt}");
+    let rules = ex_sug.json()["rules"].as_array().unwrap().clone();
+    assert!(
+        !rules.iter().any(|r| r["target"] == "src_ip" && r["pattern"] == "203.0.113.45"),
+        "risky src_ip exclusion rule was not dropped: {rules:?}"
+    );
+    let path_rule = rules.iter().find(|r| r["target"] == "path").expect("missing path rule");
+    let src_ips: Vec<String> = path_rule["srcIps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    assert!(!src_ips.contains(&"203.0.113.45".to_owned()), "risky IP remained in srcIps: {src_ips:?}");
+    assert!(src_ips.contains(&"10.0.0.1".to_owned()));
+    assert!(ex_sug.json()["reasoning"].as_str().unwrap().contains("IP Intel Guard"));
+
+    // 5. Promote to Diptera Handoff includes top-level ipIntel & ipIntelSummary without mutating raw alert chunks
+    let promo = app
+        .post("/api/triage/promote")
+        .json(json!({ "groupId": malicious_gid, "workspace": "asoc" }))
+        .await;
+    promo.assert_ok();
+    let promo_json = promo.json();
+    let token = promo_json["handoffToken"].as_str().unwrap().to_owned();
+    assert_eq!(promo_json["ipIntel"][0]["ip"], "203.0.113.45");
+    assert!(
+        promo_json["ipIntelSummary"]
+            .as_str()
+            .unwrap()
+            .contains("EvilVPS Hosting")
+    );
+
+    let handoff = app.get(format!("/api/triage/handoff/{token}")).await;
+    handoff.assert_ok();
+    let hj = handoff.json()["handoff"].clone();
+    assert_eq!(hj["ipIntel"][0]["ip"], "203.0.113.45");
+    assert!(hj["ipIntelSummary"].as_str().unwrap().contains("Local Neuropetra"));
+    assert!(hj["ipIntelSummary"].as_str().unwrap().contains("| `203.0.113.45` |"));
+    let raw_alert = &hj["chunks"][0][0];
+    assert!(raw_alert.get("ip_intel").is_none());
+    assert!(raw_alert.get("ipIntel").is_none());
+}
+
+#[laravel::test]
+async fn scenario_27_neuropetra_sidecar_http_enrichment() {
+    let dir = TempDirGuard::new("s27");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let recorded_sidecar_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let queries_ref = Arc::clone(&recorded_sidecar_queries);
+    let sidecar_router = Router::new().route(
+        "/ip-intel",
+        get(
+            |State(queries): State<Arc<Mutex<Vec<String>>>>,
+             Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                let ips_param = params.get("ips").cloned().unwrap_or_default();
+                queries.lock().await.push(ips_param.clone());
+                let requested: Vec<String> = ips_param
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                let mut cached = serde_json::Map::new();
+                for ip in requested {
+                    if ip == "203.0.113.55" {
+                        cached.insert(
+                            ip,
+                            json!({
+                                "reputation_source": "abuseipdb",
+                                "abuse_score": 90,
+                                "country_code": "RU",
+                                "isp": "BadHost",
+                                "geo_json": { "countryCode": "RU", "isp": "BadHost", "as": "AS64555 BadHost" },
+                                "total_alert_count": 30,
+                                "attack_types": ["sql_injection"]
+                            }),
+                        );
+                    } else if ip == "198.51.100.22" {
+                        cached.insert(
+                            ip,
+                            json!({
+                                "reputation_source": "virustotal",
+                                "isp": "Pending batch query",
+                                "reputation_json": {
+                                    "attributes": {
+                                        "last_analysis_stats": { "malicious": 6 }
+                                    }
+                                }
+                            }),
+                        );
+                    } else if ip == "104.16.10.10" {
+                        cached.insert(
+                            ip,
+                            json!({
+                                "reputation_source": "cdn_edge",
+                                "isp": "Cloudflare, Inc.",
+                                "geo_json": { "isp": "Cloudflare, Inc.", "as": "AS13335 Cloudflare, Inc." }
+                            }),
+                        );
+                    }
+                }
+
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({
+                        "status": "ok",
+                        "connected": true,
+                        "cached": cached
+                    })),
+                )
+            },
+        ),
+        )
+        .with_state(queries_ref);
+
+    let sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sidecar_addr = sidecar_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(sidecar_listener, sidecar_router).await;
+    });
+    let sidecar_url = format!("http://{sidecar_addr}");
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    configure_app_mocks(&app, &wazuh_url, &ollama_url).await;
+
+    let save_res = app
+        .post("/api/triage/config")
+        .json(json!({
+            "ipIntel": {
+                "enabled": true,
+                "mode": "sidecar",
+                "sidecarUrl": sidecar_url,
+                "queryTimeoutSec": 5,
+                "cacheTtlSec": 300,
+                "maxPromptIps": 5
+            }
+        }))
+        .await;
+    save_res.assert_ok();
+    assert_eq!(save_res.json()["config"]["ipIntel"]["mode"], "sidecar");
+    assert_eq!(save_res.json()["config"]["ipIntel"]["sidecarUrl"], sidecar_url);
+
+    let test_sc = app
+        .post("/api/triage/test-ip-intel")
+        .json(json!({ "ipIntel": { "mode": "sidecar", "sidecarUrl": sidecar_url } }))
+        .await;
+    test_sc.assert_ok();
+    assert_eq!(test_sc.json()["ok"], true);
+    assert_eq!(test_sc.json()["mode"], "sidecar");
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "np-bad",
+                &format_ms_iso(now_val - 40_000),
+                Some("wicida"),
+                "w-web-01",
+                "31103",
+                12,
+                "SQL Injection attempt",
+                "/api/login?id=1 UNION SELECT",
+                "203.0.113.55",
+                "500",
+                "sqlmap",
+                "UNION SELECT 1,2",
+            ),
+            make_hit(
+                "np-vt",
+                &format_ms_iso(now_val - 30_000),
+                Some("wicida"),
+                "w-web-02",
+                "31104",
+                10,
+                "Nested VT malicious host",
+                "/.env",
+                "198.51.100.22",
+                "404",
+                "l9scan",
+                "GET /.env",
+            ),
+            make_hit(
+                "np-cdn",
+                &format_ms_iso(now_val - 20_000),
+                Some("wicida"),
+                "w-web-03",
+                "31101",
+                8,
+                "Cloudflare edge 404",
+                "/apps/form/check",
+                "104.16.10.10",
+                "404",
+                "Mozilla/5.0",
+                "GET /apps/form/check",
+            ),
+            make_hit(
+                "np-priv",
+                &format_ms_iso(now_val - 10_000),
+                Some("wicida"),
+                "w-web-04",
+                "31102",
+                8,
+                "Internal RFC1918 traffic",
+                "/apps/form/internal",
+                "10.10.1.5",
+                "404",
+                "Mozilla/5.0",
+                "GET /apps/form/internal",
+            ),
+        ])
+        .await;
+
+    ollama.requests.lock().await.clear();
+    recorded_sidecar_queries.lock().await.clear();
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+
+    // Verify private IP 10.10.1.5 was never queried on Sidecar
+    let sidecar_calls = recorded_sidecar_queries.lock().await.join(",");
+    assert!(sidecar_calls.contains("203.0.113.55"));
+    assert!(sidecar_calls.contains("198.51.100.22"));
+    assert!(sidecar_calls.contains("104.16.10.10"));
+    assert!(!sidecar_calls.contains("10.10.1.5"), "private IP was queried: {sidecar_calls}");
+
+    // Verify Ollama prompt got enriched Neuropetra intel
+    let prompt_str = ollama
+        .requests
+        .lock()
+        .await
+        .iter()
+        .filter_map(|req| {
+            req.pointer("/messages/1/content")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt_str.contains("BadHost"), "missing BadHost in prompt: {prompt_str}");
+    assert!(prompt_str.contains("AS64555"), "missing AS64555 in prompt: {prompt_str}");
+    assert!(prompt_str.contains("\"vt_malicious\":6"), "missing nested VT count: {prompt_str}");
+    assert!(prompt_str.contains("\"reputation_source\":\"virustotal\""), "missing reputation_source: {prompt_str}");
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+
+    let vt_grp = groups
+        .iter()
+        .find(|g| g["source_ips"].as_array().unwrap().iter().any(|ip| ip == "198.51.100.22"))
+        .expect("missing VT group");
+    assert!(vt_grp["ip_intel"][0].get("isp").is_none(), "placeholder ISP was not stripped");
+    assert_eq!(vt_grp["ip_intel"][0]["vtMalicious"], 6);
+    assert_eq!(vt_grp["ip_intel"][0]["reputationSource"], "virustotal");
+
+    let cdn_grp = groups
+        .iter()
+        .find(|g| g["source_ips"].as_array().unwrap().iter().any(|ip| ip == "104.16.10.10"))
+        .expect("missing CDN group");
+    assert_eq!(cdn_grp["ip_intel"][0]["verdict"], "CDN Edge");
+    assert_eq!(cdn_grp["ip_intel"][0]["compositeScore"], 0);
+
+    let bad_grp = groups
+        .iter()
+        .find(|g| g["source_ips"].as_array().unwrap().iter().any(|ip| ip == "203.0.113.55"))
+        .expect("missing BadHost group");
+    let bad_gid = bad_grp["group_id"].as_str().unwrap().to_owned();
+
+    let promo = app
+        .post("/api/triage/promote")
+        .json(json!({ "groupId": bad_gid, "workspace": "asoc" }))
+        .await;
+    promo.assert_ok();
+    let token = promo.json()["handoffToken"].as_str().unwrap().to_owned();
+    let handoff = app.get(format!("/api/triage/handoff/{token}")).await;
+    handoff.assert_ok();
+    let hj = handoff.json()["handoff"].clone();
+    assert!(
+        hj["ipIntelSummary"]
+            .as_str()
+            .unwrap()
+            .contains("### Ringkasan IP Intel (Local Neuropetra)")
+    );
+    assert!(hj["chunks"][0][0].get("ip_intel").is_none());
+}
+
+#[laravel::test]
+async fn scenario_28_ignore_exclude_group_ids_and_selected_alert_ids() {
+    let dir = TempDirGuard::new("s28");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, _ollama) = start_mock_ollama().await;
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    configure_app_mocks(&app, &wazuh_url, &ollama_url).await;
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "ie-grp-1",
+                &format_ms_iso(now_val - 30_000),
+                Some("ikmicirebon"),
+                "lms-web",
+                "31533",
+                10,
+                "POST noise service.php",
+                "/lib/ajax/service.php?info=core_get_fragment",
+                "198.51.100.11",
+                "200",
+                "Mozilla/5.0",
+                "POST /lib/ajax/service.php",
+            ),
+            make_hit(
+                "ie-sub-1",
+                &format_ms_iso(now_val - 20_000),
+                Some("petra"),
+                "app-01",
+                "31101",
+                8,
+                "App check 1",
+                "/apps/form/step1",
+                "198.51.100.20",
+                "404",
+                "Mozilla/5.0",
+                "GET /apps/form/step1",
+            ),
+            make_hit(
+                "ie-sub-2",
+                &format_ms_iso(now_val - 10_000),
+                Some("petra"),
+                "app-01",
+                "31101",
+                8,
+                "App check 2",
+                "/apps/form/step2",
+                "198.51.100.20",
+                "404",
+                "Mozilla/5.0",
+                "GET /apps/form/step2",
+            ),
+        ])
+        .await;
+
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    let ikmi_gid = groups
+        .iter()
+        .find(|g| g["tenant_mapped"] == "ikmicirebon")
+        .expect("missing ikmicirebon group")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let petra_grp = groups
+        .iter()
+        .find(|g| g["tenant_mapped"] == "petra")
+        .expect("missing petra group");
+    let petra_gid = petra_grp["group_id"].as_str().unwrap().to_owned();
+    assert_eq!(petra_grp["alerts"].as_array().unwrap().len(), 2);
+
+    // 1. UI pattern with groupIds array (no groupId) succeeds & removes whole group
+    let ig_group_ids = app
+        .post("/api/triage/ignore-exclude")
+        .json(json!({
+            "groupIds": [ikmi_gid],
+            "rules": [{
+                "tenant": "ikmicirebon",
+                "target": "path",
+                "mode": "contains",
+                "pattern": "/lib/ajax/service.php?info=core_get_fragment",
+                "ruleIds": ["31533"],
+                "httpStatuses": ["200"]
+            }]
+        }))
+        .await;
+    ig_group_ids.assert_ok();
+    assert_eq!(ig_group_ids.json()["ok"], true);
+    assert_eq!(ig_group_ids.json()["removedGroups"], 1);
+    assert!(
+        ig_group_ids.json()["rulesAdded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["pattern"] == "/lib/ajax/service.php?info=core_get_fragment")
+    );
+
+    // 2. UI pattern with groupId + alertIds removes only selected alert from multi-alert group
+    let ig_alert_ids = app
+        .post("/api/triage/ignore-exclude")
+        .json(json!({
+            "groupId": petra_gid,
+            "alertIds": ["ie-sub-1"],
+            "rules": [{
+                "tenant": "petra",
+                "target": "path",
+                "mode": "contains",
+                "pattern": "/apps/form/step1",
+                "ruleIds": ["31101"],
+                "httpStatuses": ["404"]
+            }]
+        }))
+        .await;
+    ig_alert_ids.assert_ok();
+    assert_eq!(ig_alert_ids.json()["ok"], true);
+    let post_groups = ig_alert_ids.json()["snapshot"]["groups"].as_array().unwrap().clone();
+    assert!(!post_groups.iter().any(|g| g["tenant_mapped"] == "ikmicirebon"));
+    let updated_petra = post_groups
+        .iter()
+        .find(|g| g["group_id"] == petra_gid)
+        .expect("petra group should retain remaining alert");
+    let remaining_ids: Vec<String> = updated_petra["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["alert_id"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(remaining_ids, vec!["ie-sub-2".to_owned()]);
+}
+
+#[laravel::test]
+async fn scenario_29_config_persistence_no_cache_and_live_model_reload() {
+    let dir = TempDirGuard::new("sc29");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let initial_model = "hf.co/Triago/NVIDIA-Nemotron-Nano-12B-v2-Q8_0-GGUF:Q8_0";
+    let switched_model = "qwen2.5:7b";
+
+    // Configure microBatchSize = 1 so 2 distinct candidate buckets run as 2 separate chunks
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true, "defaultFetchSize": 0 },
+            "ollama": {
+                "baseUrl": ollama_url,
+                "model": initial_model,
+                "microBatchSize": 1
+            }
+        }))
+        .await
+        .assert_ok();
+
+    let cfg_get = app.get("/api/triage/config").await;
+    cfg_get.assert_ok();
+    cfg_get.assert_header("cache-control", "no-store, no-cache, must-revalidate");
+    assert_eq!(cfg_get.json()["config"]["ollama"]["model"], initial_model);
+    assert_eq!(cfg_get.json()["config"]["wazuh"]["defaultFetchSize"], 0);
+
+    // Check disk persistence in triage_config.json
+    let disk_raw = std::fs::read_to_string(dir.path.join("triage_config.json"))
+        .expect("triage_config.json should exist on disk");
+    let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
+    assert_eq!(disk_json["ollama"]["model"], initial_model);
+
+    // Seed 2 distinct attack paths so 2 micro-batch chunks execute sequentially
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "sc29-1",
+                &format_ms_iso(now_val - 20_000),
+                Some("petra"),
+                "web-01",
+                "31101",
+                10,
+                "Probe .env",
+                "/.env",
+                "203.0.113.10",
+                "404",
+                "curl/8.0",
+                "GET /.env",
+            ),
+            make_hit(
+                "sc29-2",
+                &format_ms_iso(now_val - 10_000),
+                Some("petra"),
+                "web-01",
+                "31102",
+                10,
+                "Probe .git",
+                "/.git/config",
+                "203.0.113.11",
+                "404",
+                "curl/8.0",
+                "GET /.git/config",
+            ),
+        ])
+        .await;
+
+    ollama.set_behavior(OllamaBehavior::DelayNormal { delay_ms: 250 }).await;
+
+    let app_poll = app.clone();
+    let app_switch = app.clone();
+    let ollama_obs = ollama.clone();
+
+    let poll_fut = async move {
+        app_poll
+            .post("/api/triage/worker")
+            .json(json!({ "action": "poll_now", "range": "1h" }))
+            .await
+    };
+    let switch_fut = async move {
+        for _ in 0..40 {
+            if !ollama_obs.requests.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        app_switch
+            .post("/api/triage/config")
+            .json(json!({ "ollama": { "model": switched_model } }))
+            .await
+    };
+
+    let (poll_res, switch_res) = tokio::join!(poll_fut, switch_fut);
+    poll_res.assert_ok();
+    switch_res.assert_ok();
+    assert_eq!(switch_res.json()["config"]["ollama"]["model"], switched_model);
+
+    let reqs = ollama.requests.lock().await.clone();
+    assert_eq!(reqs.len(), 2, "expected 2 micro-batch requests");
+    let models_seen: Vec<&str> = reqs
+        .iter()
+        .filter_map(|r| r.get("model").and_then(Value::as_str))
+        .collect();
+    assert_eq!(models_seen[0], initial_model);
+    assert_eq!(models_seen[1], switched_model);
+
+    // Subsequent GET still returns updated model and workerStatus reports it
+    let after_get = app.get("/api/triage/config").await;
+    after_get.assert_ok();
+    after_get.assert_header("cache-control", "no-store, no-cache, must-revalidate");
+    assert_eq!(after_get.json()["config"]["ollama"]["model"], switched_model);
+
+    let queue_res = app.get("/api/triage/queue").await;
+    queue_res.assert_ok();
+    assert_eq!(
+        queue_res.json()["workerStatus"]["aiModel"],
+        switched_model
+    );
+}
+
+#[laravel::test]
+async fn scenario_30_unlimited_and_paginated_wazuh_fetch() {
+    let dir = TempDirGuard::new("sc30");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, _ollama) = start_mock_ollama().await;
+
+    // Seed 1,250 hits (> 1,000 single-page OpenSearch limit) across two tenants/paths
+    let base_ts = now_ms() - 600_000;
+    let total_alerts = 1250usize;
+    let mut hits = Vec::with_capacity(total_alerts);
+    for i in 0..total_alerts {
+        hits.push(make_hit(
+            &format!("bulk-{i:04}"),
+            &format_ms_iso(base_ts + (i as i64) * 100),
+            Some("wicida"),
+            "app-node-1",
+            if i % 2 == 0 { "31101" } else { "31102" },
+            9,
+            "Web scan noise",
+            if i % 2 == 0 { "/.env" } else { "/wp-login.php" },
+            &format!("198.51.100.{}", (i % 200) + 1),
+            "404",
+            "python-requests/2.31",
+            "GET /.env HTTP/1.1",
+        ));
+    }
+    wazuh.set_hits(hits).await;
+
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": false,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true, "defaultFetchSize": 0 },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" }
+        }))
+        .await
+        .assert_ok();
+
+    // 1. Live feed with size=0 (unlimited) returns all 1,250 alerts via multi-page search_after
+    let live_res = app.get("/api/triage/live?range=1h&size=0").await;
+    live_res.assert_ok();
+    assert_eq!(live_res.json()["rawCount"], total_alerts);
+    assert_eq!(live_res.json()["displayedCount"], total_alerts);
+
+    // 2. Manual poll_now with size=0 (unlimited) fetches all 1,250 alerts (not capped at 200/1000)
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h", "size": 0 }))
+        .await;
+    poll_res.assert_ok();
+    assert_eq!(poll_res.json()["fetchedCount"], total_alerts);
+
+    // 3. Batch 24h pull with size=0 fetches all 1,250 alerts as well
+    let b24_start = app
+        .post("/api/triage/batch24h/run")
+        .json(json!({ "range": "24h", "size": 0 }))
+        .await;
+    assert_eq!(b24_start.status().as_u16(), 202);
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let snap = app.get("/api/triage/batch24h").await;
+        snap.assert_ok();
+        let body = snap.json();
+        if body["job"]["running"] == false && body["job"]["phase"] == "done" {
+            assert_eq!(body["job"]["fetchedCount"], total_alerts);
+            return;
+        }
+    }
+    panic!("batch24h unlimited fetch did not finish in time");
+}
+
+#[laravel::test]
+async fn scenario_31_incident_correlation_agent_flooding_and_encrypted_config() {
+    use app::services::triage::grouping::append_semantic_groups_to_list;
+    use app::services::triage::models::{AgentRef, AlertWrapper, TriageGroup};
+
+    let dir = TempDirGuard::new("sc31");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let wazuh_secret = "WazuhReadOnlySecret#2026!";
+    let pg_secret = "PgIpIntelSecret#2026!";
+
+    // 1. Unified save of all settings encrypts secrets on disk and restricts file permissions
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": {
+                "url": wazuh_url,
+                "username": "kibanaro",
+                "password": wazuh_secret,
+                "allowSelfSigned": true
+            },
+            "ollama": {
+                "baseUrl": ollama_url,
+                "model": "qwen2.5:7b"
+            },
+            "diptera": {
+                "url": "https://diptera.example.local",
+                "defaultWorkspace": "asoc"
+            },
+            "knownTenants": ["wicida"],
+            "ipIntel": {
+                "enabled": true,
+                "mode": "postgres",
+                "pgHost": "127.0.0.1",
+                "pgPort": 5433,
+                "pgDatabase": "ip_intel",
+                "pgUser": "ip_intel_read_login",
+                "pgPassword": pg_secret
+            }
+        }))
+        .await
+        .assert_ok();
+
+    let disk_cfg_path = dir.path.join("triage_config.json");
+    let disk_raw = std::fs::read_to_string(&disk_cfg_path).expect("triage_config.json missing");
+    assert!(
+        !disk_raw.contains(wazuh_secret) && !disk_raw.contains(pg_secret),
+        "plaintext secrets must never appear on disk"
+    );
+    let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
+    assert!(
+        disk_json["wazuh"]["password"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("enc:v1:"))
+    );
+    assert!(
+        disk_json["ipIntel"]["pgPassword"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("enc:v1:"))
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_mode = std::fs::metadata(&disk_cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode & 0o077, 0, "triage_config.json must not be group/world accessible");
+        let key_path = dir.path.join(".providence_config.key");
+        if key_path.exists() {
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode & 0o077, 0, ".providence_config.key must not be group/world accessible");
+        }
+    }
+
+    // Reload app from the same encrypted disk config & verify passwords and upgraded SOC prompt
+    let reloaded = create_with_data_dir(&dir.path, &[]);
+    let cfg_get = reloaded.get("/api/triage/config").await;
+    cfg_get.assert_ok();
+    assert_eq!(cfg_get.json()["config"]["wazuh"]["hasPassword"], true);
+    assert_eq!(cfg_get.json()["config"]["ipIntel"]["hasPassword"], true);
+    assert!(
+        cfg_get.json()["config"]["ollama"]["systemPrompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("MATRIKS KLASIFIKASI (INTENT × OUTCOME)"))
+    );
+
+    // 2. Seed Wazuh Rule 202 (90% full) + Rule 203 (overflow) on wicida / server-sebatik
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            json!({
+                "_id": "af-202-1",
+                "_source": {
+                    "@timestamp": format_ms_iso(now_val - 30_000),
+                    "agent": { "id": "026", "name": "server-sebatik", "labels": { "tenant": "wicida" } },
+                    "rule": {
+                        "id": "202",
+                        "level": 7,
+                        "description": "Agent event queue is 90% full.",
+                        "groups": ["wazuh", "agent_flooding"]
+                    },
+                    "decoder": { "parent": "wazuh", "name": "wazuh" },
+                    "location": "wazuh-agent",
+                    "full_log": "wazuh: Agent buffer: '90%'."
+                }
+            }),
+            json!({
+                "_id": "af-203-1",
+                "_source": {
+                    "@timestamp": format_ms_iso(now_val - 10_000),
+                    "agent": { "id": "026", "name": "server-sebatik", "labels": { "tenant": "wicida" } },
+                    "rule": {
+                        "id": "203",
+                        "level": 9,
+                        "description": "Agent event queue overflow on server-sebatik",
+                        "groups": ["wazuh", "agent_flooding"]
+                    },
+                    "decoder": { "parent": "wazuh", "name": "wazuh" },
+                    "location": "wazuh-agent",
+                    "full_log": "wazuh: Agent buffer: 'flooded'."
+                }
+            }),
+        ])
+        .await;
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+
+    // Verify both candidates arrived in a single micro-batch with enriched rule_groups/location context
+    let oreqs = ollama.requests.lock().await.clone();
+    assert_eq!(oreqs.len(), 1);
+    let user_msg = oreqs[0]["messages"][1]["content"].as_str().unwrap_or("");
+    assert!(user_msg.contains("agent_flooding"));
+    assert!(user_msg.contains("first_seen"));
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(
+        groups.len(),
+        1,
+        "Rule 202 and Rule 203 agent_flooding on server-sebatik must merge into 1 incident"
+    );
+    let grp = &groups[0];
+    assert_eq!(grp["tenant_mapped"], "wicida");
+    assert_eq!(grp["alert_count"], 2);
+    assert_eq!(grp["max_rule_level"], 9);
+    assert_eq!(grp["verdict"], "NEEDS_REVIEW");
+    let rule_ids: Vec<&str> = grp["rule_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(rule_ids.contains(&"202") && rule_ids.contains(&"203"));
+
+    // 3. Multi-stage incident sharing the same group_key escalates NEEDS_REVIEW -> TRUE_POSITIVE
+    let mut list = vec![TriageGroup {
+        group_id: "grp-stage-1".into(),
+        verdict: "NEEDS_REVIEW".into(),
+        unanalyzed: false,
+        group_key: "kampanye-203-0-113-5".into(),
+        incident_title: "Reconnaissance awal".into(),
+        tenant_mapped: "petra".into(),
+        max_rule_level: 7,
+        severity_label: "Medium".into(),
+        agents: vec![AgentRef { id: "01".into(), name: "web-01".into() }],
+        agent_name: "web-01".into(),
+        source_ips: vec!["203.0.113.5".into()],
+        rule_ids: vec!["31101".into()],
+        alert_count: 1,
+        ai_reasoning: "Probing awal 404".into(),
+        ai_model: String::new(),
+        first_seen: None,
+        last_seen: None,
+        ip_intel: Vec::new(),
+        alerts: vec![AlertWrapper {
+            alert_id: "st-1".into(),
+            raw_wazuh_alert: json!({ "rule": { "id": "31101", "level": 7 } }),
+        }],
+    }];
+    let stage2 = TriageGroup {
+        group_id: "grp-stage-2".into(),
+        verdict: "TRUE_POSITIVE".into(),
+        unanalyzed: false,
+        group_key: "kampanye-203-0-113-5".into(),
+        incident_title: "Eksploitasi SQLi Lanjutan".into(),
+        tenant_mapped: "petra".into(),
+        max_rule_level: 12,
+        severity_label: "High".into(),
+        agents: vec![AgentRef { id: "01".into(), name: "web-01".into() }],
+        agent_name: "web-01".into(),
+        source_ips: vec!["203.0.113.5".into()],
+        rule_ids: vec!["31103".into()],
+        alert_count: 1,
+        ai_reasoning: "Payload UNION SELECT terdeteksi".into(),
+        ai_model: String::new(),
+        first_seen: None,
+        last_seen: None,
+        ip_intel: Vec::new(),
+        alerts: vec![AlertWrapper {
+            alert_id: "st-2".into(),
+            raw_wazuh_alert: json!({ "rule": { "id": "31103", "level": 12 } }),
+        }],
+    };
+    append_semantic_groups_to_list(&mut list, vec![stage2]);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].verdict, "TRUE_POSITIVE");
+    assert_eq!(list[0].alert_count, 2);
+    assert_eq!(list[0].incident_title, "Eksploitasi SQLi Lanjutan");
+}
+
+#[laravel::test]
+async fn scenario_32_ai_evaluations_scoring_model_comparison_and_correction() {
+    let dir = TempDirGuard::new("sc32");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, _ollama) = start_mock_ollama().await;
+
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" }
+        }))
+        .await
+        .assert_ok();
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "ev-1",
+                &format_ms_iso(now_val - 30_000),
+                Some("petra"),
+                "web-01",
+                "31106",
+                12,
+                "Env scan",
+                "/.env",
+                "203.0.113.40",
+                "404",
+                "sqlmap",
+                "GET /.env",
+            ),
+            make_hit(
+                "ev-2",
+                &format_ms_iso(now_val - 20_000),
+                Some("wicida"),
+                "app-02",
+                "31101",
+                8,
+                "Odd query",
+                "/weird-endpoint",
+                "198.51.100.55",
+                "500",
+                "Mozilla/5.0",
+                "GET /weird-endpoint",
+            ),
+        ])
+        .await;
+
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    let tp_gid = groups
+        .iter()
+        .find(|g| g["verdict"] == "TRUE_POSITIVE")
+        .expect("missing TP group")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rev_gid = groups
+        .iter()
+        .find(|g| g["verdict"] == "NEEDS_REVIEW")
+        .expect("missing NEEDS_REVIEW group")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Confirm TP group (score 5)
+    let ev1 = app
+        .post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": tp_gid,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 5,
+            "note": "Deteksi /.env akurat",
+            "applyVerdict": true
+        }))
+        .await;
+    ev1.assert_ok();
+    assert_eq!(ev1.json()["evaluation"]["isCorrect"], true);
+    assert_eq!(ev1.json()["evaluation"]["aiModel"], "qwen2.5:7b");
+
+    // 2. Correct NEEDS_REVIEW -> TRUE_POSITIVE (missed attack FN, applyVerdict updates queue)
+    let ev2 = app
+        .post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": rev_gid,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 2,
+            "note": "Ternyata exploit aktif",
+            "applyVerdict": true
+        }))
+        .await;
+    ev2.assert_ok();
+    assert_eq!(ev2.json()["evaluation"]["isCorrect"], false);
+    assert_eq!(ev2.json()["evaluation"]["aiVerdict"], "NEEDS_REVIEW");
+    let updated_rev = ev2.json()["snapshot"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["group_id"] == rev_gid)
+        .unwrap()
+        .clone();
+    assert_eq!(updated_rev["verdict"], "TRUE_POSITIVE");
+
+    // Re-evaluating the same group preserves original aiVerdict (still marked as corrected)
+    let ev2_edit = app
+        .post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": rev_gid,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 1,
+            "note": "Catatan diperbarui",
+            "applyVerdict": true
+        }))
+        .await;
+    ev2_edit.assert_ok();
+    assert_eq!(ev2_edit.json()["evaluation"]["aiVerdict"], "NEEDS_REVIEW");
+    assert_eq!(ev2_edit.json()["evaluation"]["isCorrect"], false);
+    assert_eq!(ev2_edit.json()["evaluation"]["score"], 1);
+
+    // 3. Switch Ollama model -> poll new alert -> evaluate second model
+    app.post("/api/triage/config")
+        .json(json!({ "ollama": { "model": "llama3.1:8b" } }))
+        .await
+        .assert_ok();
+    wazuh
+        .set_hits(vec![make_hit(
+            "ev-3",
+            &format_ms_iso(now_val - 5_000),
+            Some("petra"),
+            "web-01",
+            "31104",
+            11,
+            "Git probe",
+            "/.git/HEAD",
+            "198.51.100.77",
+            "404",
+            "curl/8.0",
+            "GET /.git/HEAD",
+        )])
+        .await;
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let q_res2 = app.get("/api/triage/queue").await;
+    let llama_gid = q_res2.json()["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["ai_model"] == "llama3.1:8b")
+        .expect("missing llama3.1:8b group")["group_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ev3 = app
+        .post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": llama_gid,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 4,
+            "applyVerdict": false
+        }))
+        .await;
+    ev3.assert_ok();
+
+    // 4. Inspect aggregated summary, per-model breakdown, and confusion matrix
+    let list_res = app.get("/api/triage/evaluations").await;
+    list_res.assert_ok();
+    let body = list_res.json();
+    assert_eq!(body["summary"]["totalEvaluated"], 3);
+    assert_eq!(body["summary"]["correctCount"], 2);
+    assert_eq!(body["summary"]["incorrectCount"], 1);
+    assert_eq!(body["summary"]["falseNegativeCount"], 1);
+    assert_eq!(body["confusion"]["tpAsTp"], 2);
+    assert_eq!(body["confusion"]["reviewAsTp"], 1);
+    let by_model = body["byModel"].as_array().unwrap();
+    assert_eq!(by_model.len(), 2);
+    let qwen_row = by_model.iter().find(|m| m["model"] == "qwen2.5:7b").unwrap();
+    assert_eq!(qwen_row["total"], 2);
+    assert_eq!(qwen_row["accuracyPct"], 50.0);
+    let llama_row = by_model.iter().find(|m| m["model"] == "llama3.1:8b").unwrap();
+    assert_eq!(llama_row["total"], 1);
+    assert_eq!(llama_row["accuracyPct"], 100.0);
+
+    // 5. Persistence across restart + delete endpoint
+    let reloaded = create_with_data_dir(&dir.path, &[]);
+    let rel_list = reloaded.get("/api/triage/evaluations").await;
+    rel_list.assert_ok();
+    assert_eq!(rel_list.json()["summary"]["totalEvaluated"], 3);
+
+    let del_id = rel_list.json()["items"][0]["id"].as_str().unwrap().to_owned();
+    let del_res = reloaded
+        .delete(format!("/api/triage/evaluations/{del_id}"))
+        .await;
+    del_res.assert_ok();
+    assert_eq!(del_res.json()["evaluations"]["summary"]["totalEvaluated"], 2);
+}
+
+#[laravel::test]
+async fn scenario_33_overview_compact_queue_and_lazy_group_detail() {
+    let dir = TempDirGuard::new("sc33");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, _ollama) = start_mock_ollama().await;
+
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" }
+        }))
+        .await
+        .assert_ok();
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![make_hit(
+            "sc33-ev-1",
+            &format_ms_iso(now_val - 20_000),
+            Some("petra"),
+            "web-01",
+            "31106",
+            12,
+            "Env scan",
+            "/.env",
+            "203.0.113.55",
+            "404",
+            "sqlmap",
+            "GET /.env",
+        )])
+        .await;
+
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let overview = app.get("/api/triage/overview").await;
+    overview.assert_ok();
+    let ov_json = overview.json();
+    assert_eq!(ov_json["ok"], true);
+    assert_eq!(ov_json["counts"]["total"], 1);
+    assert_eq!(ov_json["counts"]["totalAlerts"], 1);
+    assert_eq!(ov_json["batch24hCounts"]["total"], 0);
+    assert_eq!(ov_json["historyCount"], 0);
+    assert_eq!(ov_json["evaluationsCount"], 0);
+    assert!(
+        ov_json["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "petra")
+    );
+
+    let compact_q = app.get("/api/triage/queue?compact=1").await;
+    compact_q.assert_ok();
+    let cq_json = compact_q.json();
+    let c_groups = cq_json["groups"].as_array().unwrap();
+    assert_eq!(c_groups.len(), 1);
+    assert_eq!(c_groups[0]["alert_count"], 1);
+    assert!(c_groups[0]["alerts"].as_array().unwrap().is_empty());
+
+    let gid = c_groups[0]["group_id"].as_str().unwrap().to_owned();
+
+    let full_q = app.get("/api/triage/queue").await;
+    full_q.assert_ok();
+    let f_groups = full_q.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(f_groups.len(), 1);
+    assert_eq!(f_groups[0]["alerts"].as_array().unwrap().len(), 1);
+
+    let detail = app
+        .get(format!("/api/triage/groups/{gid}?source=queue"))
+        .await;
+    detail.assert_ok();
+    let d_json = detail.json();
+    assert_eq!(d_json["ok"], true);
+    assert_eq!(d_json["source"], "queue");
+    assert_eq!(d_json["group"]["alert_count"], 1);
+    assert_eq!(d_json["group"]["alerts"].as_array().unwrap().len(), 1);
+
+    let missing = app.get("/api/triage/groups/nonexistent-id?source=queue").await;
+    missing.assert_status(StatusCode::NOT_FOUND);
+}
+
+#[laravel::test]
+async fn scenario_34_cancel_active_ai_triage_poll_and_reanalyze() {
+    let dir = TempDirGuard::new("sc34");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" }
+        }))
+        .await
+        .assert_ok();
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![make_hit(
+            "sc34-ev-1",
+            &format_ms_iso(now_val - 20_000),
+            Some("petra"),
+            "web-01",
+            "31106",
+            12,
+            "Env scan",
+            "/.env",
+            "203.0.113.88",
+            "404",
+            "sqlmap",
+            "GET /.env",
+        )])
+        .await;
+
+    *ollama.behavior.lock().await = OllamaBehavior::DelayNormal { delay_ms: 5_000 };
+
+    let started_at = std::time::Instant::now();
+    let poll_fut = async {
+        app.post("/api/triage/worker")
+            .json(json!({ "action": "poll_now", "range": "1h" }))
+            .await
+    };
+    let cancel_fut = async {
+        for _ in 0..80 {
+            let ov = app.get("/api/triage/overview").await;
+            if ov.json()["workerStatus"]["running"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        app.post("/api/triage/worker")
+            .json(json!({ "action": "cancel" }))
+            .await
+    };
+
+    let (poll_res, cancel_res) = tokio::join!(poll_fut, cancel_fut);
+    let elapsed = started_at.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "Expected poll cancel to abort promptly, took {elapsed:?}"
+    );
+
+    cancel_res.assert_ok();
+    let c_json = cancel_res.json();
+    assert_eq!(c_json["ok"], true);
+    assert_eq!(c_json["cancelled"], true);
+    assert_eq!(c_json["wasRunning"], true);
+    assert_eq!(c_json["snapshot"]["workerStatus"]["running"], false);
+    assert_eq!(c_json["snapshot"]["workerStatus"]["phase"], "cancelled");
+
+    poll_res.assert_ok();
+    let p_json = poll_res.json();
+    assert_eq!(p_json["ok"], true);
+    assert_eq!(p_json["aborted"], true);
+    assert_eq!(p_json["cancelled"], true);
+
+    let q_after_poll = app.get("/api/triage/queue").await;
+    q_after_poll.assert_ok();
+    assert!(q_after_poll.json()["groups"].as_array().unwrap().is_empty());
+
+    // Cancel while idle should succeed cleanly with wasRunning: false
+    let idle_cancel = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "cancel" }))
+        .await;
+    idle_cancel.assert_ok();
+    assert_eq!(idle_cancel.json()["cancelled"], true);
+    assert_eq!(idle_cancel.json()["wasRunning"], false);
+
+    // Verify cancelling reanalyze_ai preserves unanalyzed group
+    app.post("/api/triage/config")
+        .json(json!({ "aiEnabled": false }))
+        .await
+        .assert_ok();
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+
+    let reanalyze_fut = async {
+        app.post("/api/triage/worker")
+            .json(json!({ "action": "reanalyze_ai", "source": "queue", "enableAi": true }))
+            .await
+    };
+    let cancel_re_fut = async {
+        for _ in 0..80 {
+            let ov = app.get("/api/triage/overview").await;
+            if ov.json()["workerStatus"]["running"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        app.post("/api/triage/worker")
+            .json(json!({ "action": "cancel" }))
+            .await
+    };
+    let (re_res, cancel_re_res) = tokio::join!(reanalyze_fut, cancel_re_fut);
+    cancel_re_res.assert_ok();
+    re_res.assert_ok();
+    assert_eq!(re_res.json()["aborted"], true);
+    assert_eq!(re_res.json()["cancelled"], true);
+
+    let q_final = app.get("/api/triage/queue").await;
+    q_final.assert_ok();
+    let final_groups = q_final.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(final_groups.len(), 1);
+    assert_eq!(final_groups[0]["unanalyzed"], true);
 }

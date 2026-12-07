@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use laravel::container::Inject;
 use laravel::http::{Request, Response};
+use laravel::routing::Params;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::http::handlers::{app_error_response, json_ok, parse_json_body_as, parse_json_value};
+use crate::http::handlers::{
+    app_error_response, json_ok, parse_json_body_as, parse_json_value, parse_query_map,
+};
 use crate::services::triage::{IgnoreAndExcludeInput, TriageEngine};
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +120,24 @@ pub async fn ignore_exclude(engine: Inject<Arc<TriageEngine>>, request: Request)
         Err(e) => return app_error_response(e),
     };
     match engine.ignore_and_exclude(true, body).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GroupIdParam {
+    pub id: String,
+}
+
+pub async fn show(
+    engine: Inject<Arc<TriageEngine>>,
+    Params(params): Params<GroupIdParam>,
+    request: Request,
+) -> Response {
+    let qmap = parse_query_map(&request);
+    let source = qmap.get("source").cloned().unwrap_or_default();
+    match engine.get_group_detail(&params.id, &source).await {
         Ok(res) => json_ok(res),
         Err(err) => app_error_response(err),
     }

@@ -4,8 +4,8 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::http::handlers::{
-    auth, triage_batch24h, triage_config, triage_exclusions, triage_groups, triage_history,
-    triage_worker, users,
+    auth, triage_batch24h, triage_config, triage_evaluations, triage_exclusions, triage_groups,
+    triage_history, triage_worker, users,
 };
 use crate::http::middleware::{require_admin, require_auth};
 
@@ -43,14 +43,24 @@ pub fn routes(route: &mut Router) {
         route.post("/triage/test-wazuh", triage_config::test_wazuh);
         route.post("/triage/test-ollama", triage_config::test_ollama);
         route.post("/triage/test-diptera", triage_config::test_diptera);
+        route.post("/triage/test-ip-intel", triage_config::test_ip_intel);
+        route
+            .post("/triage/enrich-ip-intel", triage_config::enrich_ip_intel)
+            .middleware(Timeout::none());
+        route
+            .post("/triage/resolve-tenants", triage_config::resolve_tenants)
+            .middleware(Timeout::none());
 
         // Worker control, queue, stats, live feed, and SSE stream
         route
             .post("/triage/worker", triage_worker::worker_control)
             .middleware(Timeout::none());
+        route.get("/triage/overview", triage_worker::overview);
         route.get("/triage/queue", triage_worker::queue);
         route.get("/triage/stats", triage_worker::stats);
-        route.get("/triage/live", triage_worker::live);
+        route
+            .get("/triage/live", triage_worker::live)
+            .middleware(Timeout::none());
         route
             .get("/triage/stream", triage_worker::stream)
             .middleware(Timeout::none());
@@ -66,6 +76,7 @@ pub fn routes(route: &mut Router) {
         route.delete("/triage/exclusions/{id}", triage_exclusions::destroy);
 
         // Active triage queue group operations
+        route.get("/triage/groups/{id}", triage_groups::show);
         route.post("/triage/merge", triage_groups::merge);
         route.post("/triage/split", triage_groups::split);
         route.post("/triage/remove-alerts", triage_groups::remove_alerts);
@@ -100,6 +111,11 @@ pub fn routes(route: &mut Router) {
         route
             .post("/triage/history/{id}/fetch-wazuh", triage_history::fetch_history_wazuh)
             .middleware(Timeout::none());
+
+        // AI accuracy evaluations
+        route.get("/triage/evaluations", triage_evaluations::index);
+        route.post("/triage/evaluations", triage_evaluations::store);
+        route.delete("/triage/evaluations/{id}", triage_evaluations::destroy);
     });
 
     route.fallback(api_fallback);
