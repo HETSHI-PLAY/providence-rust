@@ -17,7 +17,8 @@
 /.cargo/config.local.toml
 
 # Local findings/documentation
-/docs/finding.md
-/docs/ARCHITECTURE_AND_WORKFLOW.md
+/docs/
+/docs/pic/
+pic/
 DESIGN.md
 

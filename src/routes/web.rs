@@ -10,6 +10,7 @@ pub fn routes(route: &mut Router) {
     route.any("/live", assets::index);
     route.any("/history", assets::index);
     route.any("/exclusions", assets::index);
+    route.any("/prescoring", assets::index);
     route.any("/stats", assets::index);
     route.any("/evaluations", assets::index);
     route.any("/settings", assets::index);

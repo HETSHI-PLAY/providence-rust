@@ -324,6 +324,77 @@ impl OllamaClient {
         })
     }
 
+    pub async fn embed_texts(
+        &self,
+        base_url: &str,
+        model: &str,
+        inputs: &[String],
+        timeout_sec: u64,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let clean_base = base_url.trim().trim_end_matches('/');
+        let clean_model = model.trim();
+        if clean_base.is_empty() || clean_model.is_empty() || inputs.is_empty() {
+            return Err("Ollama embed base URL atau model kosong".into());
+        }
+        let body = json!({
+            "model": clean_model,
+            "input": inputs,
+        });
+        let (status, resp_json, raw_text) = request_json(
+            &format!("{clean_base}/api/embed"),
+            reqwest::Method::POST,
+            None,
+            false,
+            timeout_sec.clamp(5, 120) * 1000,
+            Some(&body),
+        )
+        .await
+        .map_err(|err| err.message)?;
+
+        if status >= 400 {
+            return Err(format!(
+                "Ollama /api/embed HTTP {status}: {}",
+                raw_text.chars().take(180).collect::<String>()
+            ));
+        }
+        let doc = resp_json.ok_or_else(|| "Respons /api/embed bukan JSON valid".to_owned())?;
+        let arr = doc
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .or_else(|| doc.get("embedding").and_then(Value::as_array))
+            .ok_or_else(|| "Field embeddings tidak ditemukan di respons /api/embed".to_owned())?;
+
+        let parse_vec = |v: &Value| -> Option<Vec<f32>> {
+            v.as_array().map(|nums| {
+                nums.iter()
+                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                    .collect::<Vec<f32>>()
+            })
+        };
+
+        let mut out = Vec::with_capacity(inputs.len());
+        if arr.first().is_some_and(Value::is_array) {
+            for item in arr {
+                out.push(parse_vec(item).unwrap_or_default());
+            }
+        } else if inputs.len() == 1 {
+            out.push(
+                arr.iter()
+                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                    .collect(),
+            );
+        }
+
+        if out.len() != inputs.len() {
+            return Err(format!(
+                "Jumlah embedding ({}) tidak sama dengan input ({})",
+                out.len(),
+                inputs.len()
+            ));
+        }
+        Ok(out)
+    }
+
     async fn call_single_batch(
         &self,
         o: &OllamaConfig,
@@ -340,6 +411,9 @@ impl OllamaClient {
 
         let ip_limit = max_prompt_ips.clamp(1, 15);
         let has_any_ip_intel = candidates.iter().any(|c| !c.ip_intel.is_empty());
+        let has_any_pre_score = candidates
+            .iter()
+            .any(|c| c.pre_score.is_some() || !c.score_signals.is_empty());
         let mut short_to_real = HashMap::new();
         let summary_candidates: Vec<Value> = candidates
             .iter()
@@ -396,6 +470,16 @@ impl OllamaClient {
                         .collect();
                     obj.insert("ip_intel".into(), Value::Array(intel_arr));
                 }
+                if (c.pre_score.is_some() || !c.score_signals.is_empty())
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    if let Some(ps) = c.pre_score {
+                        obj.insert("pre_score".into(), json!(ps));
+                    }
+                    if !c.score_signals.is_empty() {
+                        obj.insert("score_signals".into(), json!(c.score_signals));
+                    }
+                }
                 item
             })
             .collect();
@@ -414,6 +498,11 @@ impl OllamaClient {
         if has_any_ip_intel {
             prompt_lines.push(
                 "Konteks `ip_intel` lokal tersedia: pertimbangkan `verdict`, `score`, `abuse_score`, `vt_malicious`, `isp`/`asn`, `critical_outcome` (success/allowed), `subnet24`, `related_ips_count`, dan `target_hosts_count`. Satukan kampanye dari `subnet24`/ASN yang sama dalam satu `group_key` dan sebutkan bukti intel IP secara singkat di `ai_reasoning`.".to_owned(),
+            );
+        }
+        if has_any_pre_score {
+            prompt_lines.push(
+                "Konteks `pre_score` dan `score_signals` tersedia: jika ada sinyal `ioc_match` (kecocokan MISP atau IP Intel Malicious), anggap sebagai indikator ancaman kuat kecuali jelas terbukti trafik sistem sah, dan cantumkan IOC pemicu di `ai_reasoning`.".to_owned(),
             );
         }
         if !existing_group_keys.is_empty() {

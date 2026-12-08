@@ -4,6 +4,7 @@ pub mod history;
 pub mod models;
 pub mod persistence;
 pub mod polling;
+pub mod scoring;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use crate::services::exclusions::{
     sanitize_exclusion_rule_struct, sanitize_exclusion_rule_value,
 };
 use crate::services::ip_intel_client::{IpIntelClient, TestIpIntelResult};
+use crate::services::misp_client::{MispClient, TestMispResult};
 use crate::services::ollama_client::{
     AiSuggestExclusionsResult, OllamaClient, TestOllamaResult, severity_label,
 };
@@ -41,14 +43,16 @@ use crate::services::triage::models::{
     AiEvalConfusion, AiEvalModelRow, AiEvalPendingGroup, AiEvalQuery, AiEvalSummary,
     AiEvaluationEntry, AiEvaluationsResponse, AppError, Batch24hJob, Batch24hSnapshot,
     Batch24hState, CaseHistoryEntry, ClientServerConfig, DEFAULT_SYSTEM_PROMPT, DipteraConfig,
-    ExcludedRuleHit, ExclusionRule, GroupDetailResponse, HandoffPayload, HistoryQuery,
-    IpIntelConfig, IpIntelSummary, LEGACY_DEFAULT_SYSTEM_PROMPT, LiveFeedItem, LiveFeedQuery,
-    LiveFeedResponse, MAX_ACTIVE_GROUPS, MAX_AI_EVALUATIONS, MAX_CASE_HISTORY, MAX_SEEN_IDS,
-    OllamaConfig, PollWindow, QueueFilters, QueueSnapshot, ServerConfig, StatsSummary,
-    StatsVerdicts, StoredHandoff, TenantStatRow, TriageGroup, TriageOverviewResponse, TriageState,
-    TriageStatsResponse, VALID_VERDICTS, VerdictStatBucket, WazuhConfig, WorkerStatusSnapshot,
-    default_exclusion_rules, default_ollama_model, format_ms_iso, now_iso, now_ms, parse_iso_ms,
-    random_hex,
+    EmbeddingDedupDetailResponse, EmbeddingDedupEntry, ExcludedRuleHit, ExclusionRule,
+    GroupDetailResponse, HandoffPayload, HistoryQuery, IpIntelConfig, IpIntelSummary,
+    LEGACY_DEFAULT_SYSTEM_PROMPT, LiveFeedItem, LiveFeedQuery, LiveFeedResponse, MAX_ACTIVE_GROUPS,
+    MAX_AI_EVALUATIONS, MAX_CASE_HISTORY, MAX_DEDUP_ENTRIES, MAX_DEDUP_SAMPLE_ALERTS,
+    MAX_PRE_DROPPED_ENTRIES, MAX_PRE_DROPPED_SAMPLE_ALERTS, MAX_SEEN_IDS, OllamaConfig, PollWindow,
+    PreDroppedDetailResponse, PreDroppedEntry, PreScoringConfig, QueueFilters, QueueSnapshot,
+    ServerConfig, StatsSummary, StatsVerdicts, StoredHandoff, TenantStatRow, TriageGroup,
+    TriageOverviewResponse, TriageState, TriageStatsResponse, VALID_VERDICTS, VerdictStatBucket,
+    WazuhConfig, WorkerStatusSnapshot, default_exclusion_rules, default_ollama_model,
+    format_ms_iso, now_iso, now_ms, parse_iso_ms, random_hex,
 };
 use crate::services::triage::persistence::{
     SecretCipher, read_json_safe, trim_seen_ids, write_json_atomic, write_json_atomic_secure,
@@ -57,9 +61,11 @@ use crate::services::triage::polling::{
     CancelSignal, TenantAiRunInput, collect_seen_ids, extract_newest_timestamp, poll_range_ms,
     resolve_poll_window, run_ai_on_tenant_buckets, severity_bounds,
 };
+use crate::services::triage::scoring::{current_utc_day_key, record_daily_counts};
 use crate::services::wazuh_client::{
-    FetchByIdsResult, QueryWazuhParams, TestWazuhResult, discover_wazuh_tenants, fetch_wazuh_by_ids,
-    query_wazuh_alerts, request_json, test_wazuh_connection,
+    FetchByIdsResult, QueryWazuhParams, TestWazuhResult, discover_wazuh_tenants,
+    fetch_wazuh_by_ids, fetch_wazuh_samples_by_rule_id, query_wazuh_alerts, request_json,
+    test_wazuh_connection,
 };
 
 #[derive(Debug, Clone)]
@@ -186,6 +192,7 @@ pub struct TriageEngine {
     handoffs: RwLock<HashMap<String, StoredHandoff>>,
     ollama: OllamaClient,
     ip_intel: IpIntelClient,
+    misp: MispClient,
     poll_lock: Mutex<()>,
     batch24h_lock: Mutex<()>,
     poll_epoch_tx: watch::Sender<u64>,
@@ -233,6 +240,7 @@ impl TriageEngine {
                 pg_ssl_mode: prov_cfg.ip_intel_pg_ssl_mode.clone(),
                 ..IpIntelConfig::default()
             },
+            pre_scoring: PreScoringConfig::default(),
             exclusion_rules: default_exclusion_rules(),
             updated_at: None,
         });
@@ -240,6 +248,7 @@ impl TriageEngine {
         if let Some(ref cipher) = secret_cipher {
             cfg.wazuh.password = cipher.decrypt_secret(&cfg.wazuh.password);
             cfg.ip_intel.pg_password = cipher.decrypt_secret(&cfg.ip_intel.pg_password);
+            cfg.pre_scoring.misp_api_key = cipher.decrypt_secret(&cfg.pre_scoring.misp_api_key);
         }
         let prompt_trimmed = cfg.ollama.system_prompt.trim();
         if prompt_trimmed.is_empty() || prompt_trimmed == LEGACY_DEFAULT_SYSTEM_PROMPT.trim() {
@@ -297,6 +306,7 @@ impl TriageEngine {
             handoffs: RwLock::new(HashMap::new()),
             ollama: OllamaClient::new(),
             ip_intel: IpIntelClient::new(),
+            misp: MispClient::new(),
             poll_lock: Mutex::new(()),
             batch24h_lock: Mutex::new(()),
             poll_epoch_tx,
@@ -394,6 +404,9 @@ impl TriageEngine {
                 .map_err(|err| AppError::with_status(500, err))?;
             to_disk.ip_intel.pg_password = cipher
                 .encrypt_secret(&to_disk.ip_intel.pg_password)
+                .map_err(|err| AppError::with_status(500, err))?;
+            to_disk.pre_scoring.misp_api_key = cipher
+                .encrypt_secret(&to_disk.pre_scoring.misp_api_key)
                 .map_err(|err| AppError::with_status(500, err))?;
         }
         write_json_atomic_secure(&path, &to_disk).map_err(|err| {
@@ -719,6 +732,110 @@ impl TriageEngine {
             }
             if clear_ip_intel_cache {
                 self.ip_intel.clear_cache().await;
+            }
+
+            let mut clear_misp_cache = false;
+            if let Some(ps_obj) = obj.get("preScoring").and_then(Value::as_object) {
+                let parse_str_vec = |val: &Value| -> Vec<String> {
+                    val.as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if let Some(v) = ps_obj.get("enabled").and_then(Value::as_bool) {
+                    next_cfg.pre_scoring.enabled = v;
+                }
+                if let Some(v) = ps_obj.get("rulesVersion").and_then(Value::as_str)
+                    && !v.trim().is_empty()
+                {
+                    next_cfg.pre_scoring.rules_version = v.trim().to_owned();
+                }
+                if let Some(v) = ps_obj.get("directSelectThreshold").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.direct_select_threshold = (v as i32).clamp(1, 50);
+                }
+                if let Some(v) = ps_obj.get("greyZoneMin").and_then(Value::as_i64) {
+                    let max_g = next_cfg.pre_scoring.direct_select_threshold;
+                    next_cfg.pre_scoring.grey_zone_min = (v as i32).clamp(0, max_g);
+                }
+                if let Some(v) = ps_obj.get("weightHighSeverity").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_high_severity = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("weightIocMatch").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_ioc_match = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("weightMitrePriority").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_mitre_priority = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("weightCriticalAgent").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_critical_agent = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("weightFrequencySpike").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_frequency_spike = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("weightKnownNoise").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_known_noise = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("spikeMultiplier").and_then(Value::as_f64) {
+                    next_cfg.pre_scoring.spike_multiplier = v.clamp(1.1, 50.0);
+                }
+                if let Some(v) = ps_obj.get("priorityMitreTechniques") {
+                    next_cfg.pre_scoring.priority_mitre_techniques = parse_str_vec(v)
+                        .into_iter()
+                        .map(|s| s.to_ascii_uppercase())
+                        .collect();
+                }
+                if let Some(v) = ps_obj.get("criticalAgents") {
+                    next_cfg.pre_scoring.critical_agents = parse_str_vec(v);
+                }
+                if let Some(v) = ps_obj.get("knownNoiseRuleIds") {
+                    next_cfg.pre_scoring.known_noise_rule_ids = parse_str_vec(v);
+                }
+                if let Some(v) = ps_obj.get("mispEnabled").and_then(Value::as_bool) {
+                    next_cfg.pre_scoring.misp_enabled = v;
+                }
+                if let Some(v) = ps_obj.get("mispUrl").and_then(Value::as_str) {
+                    next_cfg.pre_scoring.misp_url = v.trim().trim_end_matches('/').to_owned();
+                }
+                if ps_obj
+                    .get("clearMispApiKey")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    next_cfg.pre_scoring.misp_api_key.clear();
+                } else if let Some(v) = ps_obj.get("mispApiKey").and_then(Value::as_str)
+                    && !v.trim().is_empty()
+                {
+                    next_cfg.pre_scoring.misp_api_key = v.trim().to_owned();
+                }
+                if let Some(v) = ps_obj.get("mispAllowSelfSigned").and_then(Value::as_bool) {
+                    next_cfg.pre_scoring.misp_allow_self_signed = v;
+                }
+                if let Some(v) = ps_obj.get("mispCacheTtlSec").and_then(Value::as_u64) {
+                    next_cfg.pre_scoring.misp_cache_ttl_sec = v.clamp(30, 86400);
+                }
+                if let Some(v) = ps_obj.get("embeddingDedupEnabled").and_then(Value::as_bool) {
+                    next_cfg.pre_scoring.embedding_dedup_enabled = v;
+                }
+                if let Some(v) = ps_obj.get("embeddingModel").and_then(Value::as_str)
+                    && !v.trim().is_empty()
+                {
+                    next_cfg.pre_scoring.embedding_model = v.trim().to_owned();
+                }
+                if let Some(v) = ps_obj
+                    .get("embeddingSimilarityThreshold")
+                    .and_then(Value::as_f64)
+                {
+                    next_cfg.pre_scoring.embedding_similarity_threshold = v.clamp(0.5, 0.999);
+                }
+                clear_misp_cache = true;
+            }
+            if clear_misp_cache {
+                self.misp.clear_cache().await;
             }
 
             next_cfg.updated_at = Some(now_iso());
@@ -1101,6 +1218,28 @@ impl TriageEngine {
         self.ip_intel.test_connection(&c).await
     }
 
+    pub async fn test_misp(&self, override_cfg: Option<Value>) -> Result<TestMispResult, AppError> {
+        let mut cfg = self.config.read().await.pre_scoring.clone();
+        if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
+            let inner = ov
+                .get("preScoring")
+                .and_then(Value::as_object)
+                .unwrap_or(&ov);
+            if let Some(v) = inner.get("mispUrl").and_then(Value::as_str) {
+                cfg.misp_url = v.trim().trim_end_matches('/').to_owned();
+            }
+            if let Some(v) = inner.get("mispApiKey").and_then(Value::as_str)
+                && !v.trim().is_empty()
+            {
+                cfg.misp_api_key = v.trim().to_owned();
+            }
+            if let Some(v) = inner.get("mispAllowSelfSigned").and_then(Value::as_bool) {
+                cfg.misp_allow_self_signed = v;
+            }
+        }
+        self.misp.test_connection(&cfg).await
+    }
+
     pub async fn enrich_existing_groups_ip_intel(&self) -> Result<Value, AppError> {
         let cfg = self.config.read().await.clone();
         if !cfg.ip_intel.enabled {
@@ -1232,6 +1371,9 @@ impl TriageEngine {
             last_batch_count: st.worker_status.last_batch_count,
             last_excluded_count: st.worker_status.last_excluded_count,
             last_analyzed_count: st.worker_status.last_analyzed_count,
+            pre_direct_count: st.worker_status.pre_direct_count,
+            pre_dropped_count: st.worker_status.pre_dropped_count,
+            embedding_dedup_saved: st.worker_status.embedding_dedup_saved,
             next_poll_at: st.worker_status.next_poll_at.clone(),
             worker_enabled: cfg.worker_enabled,
             ai_enabled: cfg.ai_enabled,
@@ -1588,9 +1730,51 @@ impl TriageEngine {
         top_excluded_rules.truncate(10);
 
         let excluded_alerts = st.excluded_alert_map.len();
+        let pre_dropped_alerts: usize = st.pre_dropped_summary.values().map(|e| e.count).sum();
+        let mut pre_dropped_entries: Vec<PreDroppedEntry> = st
+            .pre_dropped_summary
+            .values()
+            .cloned()
+            .map(|mut e| {
+                e.sample_count = e.sample_alerts.len().max(e.sample_count);
+                e.sample_alerts.clear();
+                e
+            })
+            .collect();
+        pre_dropped_entries.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
+        pre_dropped_entries.truncate(100);
+
+        let embedding_dedup_saved_total: usize = st
+            .embedding_dedup_summary
+            .values()
+            .map(|e| e.merged_candidates)
+            .sum();
+        let mut embedding_dedup_entries: Vec<EmbeddingDedupEntry> = st
+            .embedding_dedup_summary
+            .values()
+            .cloned()
+            .map(|mut e| {
+                e.sample_count = e.sample_alerts.len().max(e.sample_count);
+                e.sample_alerts.clear();
+                e
+            })
+            .collect();
+        embedding_dedup_entries.sort_by(|a, b| {
+            b.merged_candidates
+                .cmp(&a.merged_candidates)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.merged_rule_id.cmp(&b.merged_rule_id))
+        });
+        embedding_dedup_entries.truncate(100);
+
         let dismissed_alerts = st.dismissed_alert_ids.len();
         let ai_triaged_alerts = active_queue_alerts + case_alerts + dismissed_alerts;
-        let total_handled_alerts = ai_triaged_alerts + excluded_alerts;
+        let total_handled_alerts = ai_triaged_alerts + excluded_alerts + pre_dropped_alerts;
         let active_exclusion_rules = cfg.exclusion_rules.iter().filter(|r| r.enabled).count();
 
         let mut per_tenant: Vec<TenantStatRow> = tenant_map.into_values().collect();
@@ -1606,6 +1790,8 @@ impl TriageEngine {
                 total_handled_alerts,
                 ai_triaged_alerts,
                 excluded_alerts,
+                pre_dropped_alerts,
+                embedding_dedup_saved_total,
                 case_alerts,
                 cases_created: hist.len(),
                 dismissed_alerts,
@@ -1621,6 +1807,8 @@ impl TriageEngine {
             },
             per_tenant,
             top_excluded_rules,
+            pre_dropped_entries,
+            embedding_dedup_entries,
             worker_enabled: cfg.worker_enabled,
             ai_enabled: cfg.ai_enabled,
             worker_status,
@@ -2219,7 +2407,7 @@ impl TriageEngine {
 
         let live_cfg = self.config.read().await.clone();
         let fetched_count = wazuh_res.hits.len();
-        let (seen_ids, excluded_map_snap, existing_groups_snap) = {
+        let (seen_ids, excluded_map_snap, existing_groups_snap, daily_baseline_snap) = {
             let st = self.state.read().await;
             let seen = collect_seen_ids(
                 &st.processed_alert_ids,
@@ -2231,6 +2419,7 @@ impl TriageEngine {
                 seen,
                 st.excluded_alert_map.clone(),
                 st.groups.clone(),
+                st.rule_agent_daily_counts.clone(),
             )
         };
 
@@ -2287,10 +2476,12 @@ impl TriageEngine {
             TenantAiRunInput {
                 ollama: &self.ollama,
                 ip_intel_client: &self.ip_intel,
+                misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: false,
                 by_tenant_buckets: &pre.by_tenant_buckets,
                 existing_groups: &existing_groups_snap,
+                daily_baseline: Some(&daily_baseline_snap),
                 cancel: Some(self.poll_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -2350,6 +2541,21 @@ impl TriageEngine {
             for (aid, entry) in pre.newly_excluded {
                 st.excluded_alert_map.insert(aid, entry);
             }
+            for aid in &ai_out.dropped_alert_ids {
+                if existing_proc.insert(aid.clone()) {
+                    st.processed_alert_ids.push(aid.clone());
+                }
+            }
+            merge_pre_dropped_entries(&mut st.pre_dropped_summary, ai_out.pre_dropped_entries);
+            merge_embedding_dedup_entries(
+                &mut st.embedding_dedup_summary,
+                ai_out.embedding_dedup_entries,
+            );
+            record_daily_counts(
+                &mut st.rule_agent_daily_counts,
+                &pre.by_tenant_buckets,
+                &current_utc_day_key(),
+            );
             trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
 
             if advance_watermark {
@@ -2371,16 +2577,29 @@ impl TriageEngine {
             st.worker_status.phase = "idle".into();
             st.worker_status.ai_active = final_ai_active;
             st.worker_status.ai_model = final_ai_model;
-            st.worker_status.phase_message = format!(
-                "Poll selesai: {fetched_count} alert, {} excluded, {} dianalisis AI.",
-                pre.excluded_count, ai_out.analyzed_count
-            );
+            st.worker_status.phase_message = if ai_out.pre_direct_count > 0 || ai_out.pre_dropped_count > 0 {
+                format!(
+                    "Poll selesai: {fetched_count} alert, {} excluded, {} bypass, {} AI, {} pre-skip.",
+                    pre.excluded_count,
+                    ai_out.pre_direct_count,
+                    ai_out.analyzed_count,
+                    ai_out.pre_dropped_count
+                )
+            } else {
+                format!(
+                    "Poll selesai: {fetched_count} alert, {} excluded, {} dianalisis AI.",
+                    pre.excluded_count, ai_out.analyzed_count
+                )
+            };
             st.worker_status.active_tenant.clear();
             st.worker_status.last_duration_ms = dur;
             st.worker_status.last_success_at = Some(now_iso());
             st.worker_status.last_batch_count = fetched_count;
             st.worker_status.last_excluded_count = pre.excluded_count;
             st.worker_status.last_analyzed_count = ai_out.analyzed_count;
+            st.worker_status.pre_direct_count = ai_out.pre_direct_count;
+            st.worker_status.pre_dropped_count = ai_out.pre_dropped_count;
+            st.worker_status.embedding_dedup_saved = ai_out.embedding_dedup_saved;
             st.worker_status.analyzed_count = ai_out.analyzed_count;
             self.save_state(&st).await;
         }
@@ -2394,6 +2613,9 @@ impl TriageEngine {
             "fetchedCount": fetched_count,
             "excludedCount": pre.excluded_count,
             "analyzedCount": ai_out.analyzed_count,
+            "preDirectCount": ai_out.pre_direct_count,
+            "preDroppedCount": ai_out.pre_dropped_count,
+            "embeddingDedupSaved": ai_out.embedding_dedup_saved,
             "window": {
                 "sinceIso": window.since_iso,
                 "untilIso": window.until_iso,
@@ -2515,10 +2737,12 @@ impl TriageEngine {
             TenantAiRunInput {
                 ollama: &self.ollama,
                 ip_intel_client: &self.ip_intel,
+                misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: true,
                 by_tenant_buckets: &pre.by_tenant_buckets,
                 existing_groups: &analyzed_existing,
+                daily_baseline: None,
                 cancel: Some(self.poll_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -2603,6 +2827,11 @@ impl TriageEngine {
                 let mut st = self.state.write().await;
                 st.groups.retain(|g| !target_ids.contains(&g.group_id));
                 append_semantic_groups_to_list(&mut st.groups, ai_out.groups);
+                merge_pre_dropped_entries(&mut st.pre_dropped_summary, ai_out.pre_dropped_entries);
+                merge_embedding_dedup_entries(
+                    &mut st.embedding_dedup_summary,
+                    ai_out.embedding_dedup_entries,
+                );
                 st.worker_status.running = false;
                 st.worker_status.phase = "idle".into();
                 st.worker_status.ai_active = final_ai_active;
@@ -2610,6 +2839,9 @@ impl TriageEngine {
                 st.worker_status.active_tenant.clear();
                 st.worker_status.last_duration_ms = (now_ms() - started).max(0);
                 st.worker_status.last_analyzed_count = analyzed_alerts;
+                st.worker_status.pre_direct_count = ai_out.pre_direct_count;
+                st.worker_status.pre_dropped_count = ai_out.pre_dropped_count;
+                st.worker_status.embedding_dedup_saved = ai_out.embedding_dedup_saved;
                 st.worker_status.phase_message = format!(
                     "Analisis ulang selesai: {analyzed_alerts} alert berhasil dianalisis."
                 );
@@ -2868,10 +3100,12 @@ impl TriageEngine {
             TenantAiRunInput {
                 ollama: &self.ollama,
                 ip_intel_client: &self.ip_intel,
+                misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: false,
                 by_tenant_buckets: &pre.by_tenant_buckets,
                 existing_groups: &[],
+                daily_baseline: None,
                 cancel: Some(self.batch24h_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -3994,6 +4228,9 @@ impl TriageEngine {
         let mut score_sum = 0usize;
         let mut tp_pred_total = 0usize;
         let mut tp_pred_correct = 0usize;
+        let mut actual_tp_total = 0usize;
+        let mut tp_hits = 0usize;
+        let mut escalated_tp_hits = 0usize;
         let mut false_negative_count = 0usize;
         let mut false_positive_overcall_count = 0usize;
         let mut confusion = AiEvalConfusion::default();
@@ -4003,6 +4240,9 @@ impl TriageEngine {
             total: usize,
             correct: usize,
             score_sum: usize,
+            actual_tp_total: usize,
+            tp_hits: usize,
+            escalated_tp_hits: usize,
             false_negatives: usize,
             false_positives: usize,
         }
@@ -4022,6 +4262,15 @@ impl TriageEngine {
                 tp_pred_total += 1;
                 if an_v == "TRUE_POSITIVE" {
                     tp_pred_correct += 1;
+                }
+            }
+            if an_v == "TRUE_POSITIVE" {
+                actual_tp_total += 1;
+                if ai_v == "TRUE_POSITIVE" {
+                    tp_hits += 1;
+                }
+                if ai_v != "FALSE_POSITIVE" {
+                    escalated_tp_hits += 1;
                 }
             }
             if is_fn {
@@ -4055,6 +4304,15 @@ impl TriageEngine {
                 agg.correct += 1;
             }
             agg.score_sum += ev.score as usize;
+            if an_v == "TRUE_POSITIVE" {
+                agg.actual_tp_total += 1;
+                if ai_v == "TRUE_POSITIVE" {
+                    agg.tp_hits += 1;
+                }
+                if ai_v != "FALSE_POSITIVE" {
+                    agg.escalated_tp_hits += 1;
+                }
+            }
             if is_fn {
                 agg.false_negatives += 1;
             }
@@ -4082,6 +4340,16 @@ impl TriageEngine {
         } else {
             0.0
         };
+        let tp_recall_pct = if actual_tp_total > 0 {
+            round1((tp_hits as f64 / actual_tp_total as f64) * 100.0)
+        } else {
+            0.0
+        };
+        let escalation_recall_pct = if actual_tp_total > 0 {
+            round1((escalated_tp_hits as f64 / actual_tp_total as f64) * 100.0)
+        } else {
+            0.0
+        };
 
         let mut by_model: Vec<AiEvalModelRow> = model_aggs
             .into_iter()
@@ -4097,6 +4365,16 @@ impl TriageEngine {
                 },
                 avg_score: if agg.total > 0 {
                     round2(agg.score_sum as f64 / agg.total as f64)
+                } else {
+                    0.0
+                },
+                tp_recall_pct: if agg.actual_tp_total > 0 {
+                    round1((agg.tp_hits as f64 / agg.actual_tp_total as f64) * 100.0)
+                } else {
+                    0.0
+                },
+                escalation_recall_pct: if agg.actual_tp_total > 0 {
+                    round1((agg.escalated_tp_hits as f64 / agg.actual_tp_total as f64) * 100.0)
                 } else {
                     0.0
                 },
@@ -4192,6 +4470,8 @@ impl TriageEngine {
                 accuracy_pct,
                 avg_score,
                 tp_precision_pct,
+                tp_recall_pct,
+                escalation_recall_pct,
                 false_negative_count,
                 false_positive_overcall_count,
             },
@@ -4365,7 +4645,216 @@ impl TriageEngine {
         }))
     }
 
+    pub async fn get_pre_dropped_detail(
+        &self,
+        key: &str,
+    ) -> Result<PreDroppedDetailResponse, AppError> {
+        let target_key = key.trim();
+        if target_key.is_empty() {
+            return Err(AppError::bad_request("Parameter key wajib diisi."));
+        }
+        let mut entry = {
+            let st = self.state.read().await;
+            st.pre_dropped_summary
+                .get(target_key)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("Entri Pre-Skip tidak ditemukan."))?
+        };
+
+        let mut alerts = std::mem::take(&mut entry.sample_alerts);
+        let mut fetched_from_wazuh = false;
+        if alerts.is_empty() && !entry.rule_id.trim().is_empty() {
+            let w_cfg = self.config.read().await.wazuh.clone();
+            if !w_cfg.url.trim().is_empty()
+                && let Ok(fetched) = fetch_wazuh_samples_by_rule_id(
+                    &w_cfg,
+                    &entry.rule_id,
+                    MAX_PRE_DROPPED_SAMPLE_ALERTS,
+                )
+                .await
+                && !fetched.is_empty()
+            {
+                alerts = fetched;
+                fetched_from_wazuh = true;
+            }
+        }
+        entry.sample_count = alerts.len().max(entry.sample_count);
+        Ok(PreDroppedDetailResponse {
+            ok: true,
+            entry,
+            alerts,
+            fetched_from_wazuh,
+        })
+    }
+
+    pub async fn get_embedding_dedup_detail(
+        &self,
+        key: &str,
+    ) -> Result<EmbeddingDedupDetailResponse, AppError> {
+        let target_key = key.trim();
+        if target_key.is_empty() {
+            return Err(AppError::bad_request("Parameter key wajib diisi."));
+        }
+        let mut entry = {
+            let st = self.state.read().await;
+            st.embedding_dedup_summary
+                .get(target_key)
+                .cloned()
+                .ok_or_else(|| AppError::not_found("Entri Dedup tidak ditemukan."))?
+        };
+        let alerts = std::mem::take(&mut entry.sample_alerts);
+        entry.sample_count = alerts.len().max(entry.sample_count);
+        Ok(EmbeddingDedupDetailResponse {
+            ok: true,
+            entry,
+            alerts,
+        })
+    }
+
     pub fn normalize_tenant(raw: &str) -> String {
         normalize_tenant_scope(raw)
+    }
+}
+
+fn merge_pre_dropped_entries(
+    map: &mut BTreeMap<String, PreDroppedEntry>,
+    incoming: Vec<PreDroppedEntry>,
+) {
+    for mut inc in incoming {
+        match map.get_mut(&inc.key) {
+            Some(existing) => {
+                existing.count = existing.count.saturating_add(inc.count);
+                existing.max_rule_level = existing.max_rule_level.max(inc.max_rule_level);
+                if !inc.rule_description.is_empty() {
+                    existing.rule_description = inc.rule_description;
+                }
+                if !inc.signals.is_empty() {
+                    existing.signals = inc.signals;
+                }
+                if existing.sample_agent.is_empty() && !inc.sample_agent.is_empty() {
+                    existing.sample_agent = inc.sample_agent;
+                }
+                if existing.sample_ip.is_empty() && !inc.sample_ip.is_empty() {
+                    existing.sample_ip = inc.sample_ip;
+                }
+                if let Some(ref ts) = inc.last_seen
+                    && existing.last_seen.as_ref().is_none_or(|cur| ts > cur)
+                {
+                    existing.last_seen = Some(ts.clone());
+                }
+                if !inc.sample_alerts.is_empty() {
+                    let mut seen_ids: HashSet<String> = existing
+                        .sample_alerts
+                        .iter()
+                        .map(|a| a.alert_id.clone())
+                        .collect();
+                    for al in inc.sample_alerts {
+                        if seen_ids.insert(al.alert_id.clone()) {
+                            existing.sample_alerts.push(al);
+                        }
+                    }
+                    if existing.sample_alerts.len() > MAX_PRE_DROPPED_SAMPLE_ALERTS {
+                        let drop_n = existing.sample_alerts.len() - MAX_PRE_DROPPED_SAMPLE_ALERTS;
+                        existing.sample_alerts.drain(0..drop_n);
+                    }
+                }
+                existing.sample_count = existing.sample_alerts.len().max(existing.sample_count);
+            }
+            None => {
+                if inc.sample_alerts.len() > MAX_PRE_DROPPED_SAMPLE_ALERTS {
+                    let drop_n = inc.sample_alerts.len() - MAX_PRE_DROPPED_SAMPLE_ALERTS;
+                    inc.sample_alerts.drain(0..drop_n);
+                }
+                inc.sample_count = inc.sample_alerts.len().max(inc.sample_count);
+                map.insert(inc.key.clone(), inc);
+            }
+        }
+    }
+    if map.len() > MAX_PRE_DROPPED_ENTRIES {
+        let mut keys_ranked: Vec<(String, usize, String)> = map
+            .values()
+            .map(|e| (e.key.clone(), e.count, e.last_seen.clone().unwrap_or_default()))
+            .collect();
+        keys_ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let drop_n = map.len() - MAX_PRE_DROPPED_ENTRIES;
+        for (k, _, _) in keys_ranked.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn merge_embedding_dedup_entries(
+    map: &mut BTreeMap<String, EmbeddingDedupEntry>,
+    incoming: Vec<EmbeddingDedupEntry>,
+) {
+    for mut inc in incoming {
+        match map.get_mut(&inc.key) {
+            Some(existing) => {
+                existing.merged_candidates = existing
+                    .merged_candidates
+                    .saturating_add(inc.merged_candidates);
+                existing.merged_alerts = existing.merged_alerts.saturating_add(inc.merged_alerts);
+                existing.similarity = existing.similarity.max(inc.similarity);
+                if !inc.representative_desc.is_empty() {
+                    existing.representative_desc = inc.representative_desc;
+                }
+                if !inc.merged_desc.is_empty() {
+                    existing.merged_desc = inc.merged_desc;
+                }
+                if existing.sample_agent.is_empty() && !inc.sample_agent.is_empty() {
+                    existing.sample_agent = inc.sample_agent;
+                }
+                if existing.sample_ip.is_empty() && !inc.sample_ip.is_empty() {
+                    existing.sample_ip = inc.sample_ip;
+                }
+                if let Some(ref ts) = inc.last_seen
+                    && existing.last_seen.as_ref().is_none_or(|cur| ts > cur)
+                {
+                    existing.last_seen = Some(ts.clone());
+                }
+                if !inc.sample_alerts.is_empty() {
+                    let mut seen_ids: HashSet<String> = existing
+                        .sample_alerts
+                        .iter()
+                        .map(|a| a.alert_id.clone())
+                        .collect();
+                    for al in inc.sample_alerts {
+                        if seen_ids.insert(al.alert_id.clone()) {
+                            existing.sample_alerts.push(al);
+                        }
+                    }
+                    if existing.sample_alerts.len() > MAX_DEDUP_SAMPLE_ALERTS {
+                        let drop_n = existing.sample_alerts.len() - MAX_DEDUP_SAMPLE_ALERTS;
+                        existing.sample_alerts.drain(0..drop_n);
+                    }
+                }
+                existing.sample_count = existing.sample_alerts.len().max(existing.sample_count);
+            }
+            None => {
+                if inc.sample_alerts.len() > MAX_DEDUP_SAMPLE_ALERTS {
+                    let drop_n = inc.sample_alerts.len() - MAX_DEDUP_SAMPLE_ALERTS;
+                    inc.sample_alerts.drain(0..drop_n);
+                }
+                inc.sample_count = inc.sample_alerts.len().max(inc.sample_count);
+                map.insert(inc.key.clone(), inc);
+            }
+        }
+    }
+    if map.len() > MAX_DEDUP_ENTRIES {
+        let mut keys_ranked: Vec<(String, usize, String)> = map
+            .values()
+            .map(|e| {
+                (
+                    e.key.clone(),
+                    e.merged_candidates,
+                    e.last_seen.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        keys_ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let drop_n = map.len() - MAX_DEDUP_ENTRIES;
+        for (k, _, _) in keys_ranked.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
     }
 }

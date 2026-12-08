@@ -44,6 +44,7 @@ pub fn routes(route: &mut Router) {
         route.post("/triage/test-ollama", triage_config::test_ollama);
         route.post("/triage/test-diptera", triage_config::test_diptera);
         route.post("/triage/test-ip-intel", triage_config::test_ip_intel);
+        route.post("/triage/test-misp", triage_config::test_misp);
         route
             .post("/triage/enrich-ip-intel", triage_config::enrich_ip_intel)
             .middleware(Timeout::none());
@@ -77,6 +78,8 @@ pub fn routes(route: &mut Router) {
 
         // Active triage queue group operations
         route.get("/triage/groups/{id}", triage_groups::show);
+        route.get("/triage/prescoring/dropped", triage_groups::pre_dropped_detail);
+        route.get("/triage/prescoring/dedup", triage_groups::embedding_dedup_detail);
         route.post("/triage/merge", triage_groups::merge);
         route.post("/triage/split", triage_groups::split);
         route.post("/triage/remove-alerts", triage_groups::remove_alerts);

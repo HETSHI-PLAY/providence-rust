@@ -11,6 +11,10 @@ pub const MAX_ALERTS_PER_CASE: usize = 1000;
 pub const OLLAMA_MICRO_BATCH_SIZE: usize = 8;
 pub const HANDOFF_TTL_MS: i64 = 15 * 60 * 1000;
 pub const MAX_HANDOFFS: usize = 100;
+pub const MAX_PRE_DROPPED_ENTRIES: usize = 200;
+pub const MAX_PRE_DROPPED_SAMPLE_ALERTS: usize = 25;
+pub const MAX_DEDUP_ENTRIES: usize = 200;
+pub const MAX_DEDUP_SAMPLE_ALERTS: usize = 25;
 
 pub const VALID_VERDICTS: &[&str] = &["TRUE_POSITIVE", "NEEDS_REVIEW", "FALSE_POSITIVE"];
 
@@ -505,6 +509,199 @@ fn default_ip_intel_max_prompt_ips() -> usize {
     5
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreSignal {
+    pub code: String,
+    pub label: String,
+    pub weight: i32,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreScoringConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_rules_version")]
+    pub rules_version: String,
+    #[serde(default = "default_direct_select_threshold")]
+    pub direct_select_threshold: i32,
+    #[serde(default = "default_grey_zone_min")]
+    pub grey_zone_min: i32,
+    #[serde(default = "default_weight_high_severity")]
+    pub weight_high_severity: i32,
+    #[serde(default = "default_weight_ioc_match")]
+    pub weight_ioc_match: i32,
+    #[serde(default = "default_weight_mitre_priority")]
+    pub weight_mitre_priority: i32,
+    #[serde(default = "default_weight_critical_agent")]
+    pub weight_critical_agent: i32,
+    #[serde(default = "default_weight_frequency_spike")]
+    pub weight_frequency_spike: i32,
+    #[serde(default = "default_weight_known_noise")]
+    pub weight_known_noise: i32,
+    #[serde(default = "default_spike_multiplier")]
+    pub spike_multiplier: f64,
+    #[serde(default = "default_priority_mitre")]
+    pub priority_mitre_techniques: Vec<String>,
+    #[serde(default)]
+    pub critical_agents: Vec<String>,
+    #[serde(default)]
+    pub known_noise_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub misp_enabled: bool,
+    #[serde(default)]
+    pub misp_url: String,
+    #[serde(default)]
+    pub misp_api_key: String,
+    #[serde(default = "default_true")]
+    pub misp_allow_self_signed: bool,
+    #[serde(default = "default_misp_cache_ttl_sec")]
+    pub misp_cache_ttl_sec: u64,
+    #[serde(default)]
+    pub embedding_dedup_enabled: bool,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default = "default_embedding_threshold")]
+    pub embedding_similarity_threshold: f64,
+}
+
+fn default_rules_version() -> String {
+    "v1.0".into()
+}
+fn default_direct_select_threshold() -> i32 {
+    5
+}
+fn default_grey_zone_min() -> i32 {
+    2
+}
+fn default_weight_high_severity() -> i32 {
+    3
+}
+fn default_weight_ioc_match() -> i32 {
+    3
+}
+fn default_weight_mitre_priority() -> i32 {
+    2
+}
+fn default_weight_critical_agent() -> i32 {
+    2
+}
+fn default_weight_frequency_spike() -> i32 {
+    2
+}
+fn default_weight_known_noise() -> i32 {
+    -3
+}
+fn default_spike_multiplier() -> f64 {
+    3.0
+}
+fn default_misp_cache_ttl_sec() -> u64 {
+    3600
+}
+fn default_embedding_model() -> String {
+    "bge-m3".into()
+}
+fn default_embedding_threshold() -> f64 {
+    0.90
+}
+pub fn default_priority_mitre() -> Vec<String> {
+    [
+        "T1190", "T1059", "T1505.003", "T1110", "T1078", "T1003", "T1021", "T1071", "T1041",
+        "T1486", "T1068", "T1133",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+impl Default for PreScoringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules_version: default_rules_version(),
+            direct_select_threshold: 5,
+            grey_zone_min: 2,
+            weight_high_severity: 3,
+            weight_ioc_match: 3,
+            weight_mitre_priority: 2,
+            weight_critical_agent: 2,
+            weight_frequency_spike: 2,
+            weight_known_noise: -3,
+            spike_multiplier: 3.0,
+            priority_mitre_techniques: default_priority_mitre(),
+            critical_agents: Vec::new(),
+            known_noise_rule_ids: Vec::new(),
+            misp_enabled: false,
+            misp_url: String::new(),
+            misp_api_key: String::new(),
+            misp_allow_self_signed: true,
+            misp_cache_ttl_sec: 3600,
+            embedding_dedup_enabled: false,
+            embedding_model: default_embedding_model(),
+            embedding_similarity_threshold: 0.90,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientPreScoringConfig {
+    pub enabled: bool,
+    pub rules_version: String,
+    pub direct_select_threshold: i32,
+    pub grey_zone_min: i32,
+    pub weight_high_severity: i32,
+    pub weight_ioc_match: i32,
+    pub weight_mitre_priority: i32,
+    pub weight_critical_agent: i32,
+    pub weight_frequency_spike: i32,
+    pub weight_known_noise: i32,
+    pub spike_multiplier: f64,
+    pub priority_mitre_techniques: Vec<String>,
+    pub critical_agents: Vec<String>,
+    pub known_noise_rule_ids: Vec<String>,
+    pub misp_enabled: bool,
+    pub misp_url: String,
+    pub misp_has_api_key: bool,
+    pub misp_allow_self_signed: bool,
+    pub misp_cache_ttl_sec: u64,
+    pub embedding_dedup_enabled: bool,
+    pub embedding_model: String,
+    pub embedding_similarity_threshold: f64,
+}
+
+impl From<&PreScoringConfig> for ClientPreScoringConfig {
+    fn from(c: &PreScoringConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            rules_version: c.rules_version.clone(),
+            direct_select_threshold: c.direct_select_threshold,
+            grey_zone_min: c.grey_zone_min,
+            weight_high_severity: c.weight_high_severity,
+            weight_ioc_match: c.weight_ioc_match,
+            weight_mitre_priority: c.weight_mitre_priority,
+            weight_critical_agent: c.weight_critical_agent,
+            weight_frequency_spike: c.weight_frequency_spike,
+            weight_known_noise: c.weight_known_noise,
+            spike_multiplier: c.spike_multiplier,
+            priority_mitre_techniques: c.priority_mitre_techniques.clone(),
+            critical_agents: c.critical_agents.clone(),
+            known_noise_rule_ids: c.known_noise_rule_ids.clone(),
+            misp_enabled: c.misp_enabled,
+            misp_url: c.misp_url.clone(),
+            misp_has_api_key: !c.misp_api_key.is_empty(),
+            misp_allow_self_signed: c.misp_allow_self_signed,
+            misp_cache_ttl_sec: c.misp_cache_ttl_sec,
+            embedding_dedup_enabled: c.embedding_dedup_enabled,
+            embedding_model: c.embedding_model.clone(),
+            embedding_similarity_threshold: c.embedding_similarity_threshold,
+        }
+    }
+}
+
 impl Default for IpIntelConfig {
     fn default() -> Self {
         Self {
@@ -739,6 +936,8 @@ pub struct ServerConfig {
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub ip_intel: IpIntelConfig,
+    #[serde(default)]
+    pub pre_scoring: PreScoringConfig,
     #[serde(default = "default_exclusion_rules")]
     pub exclusion_rules: Vec<ExclusionRule>,
     #[serde(default)]
@@ -755,6 +954,7 @@ pub struct ClientServerConfig {
     pub wazuh: ClientWazuhConfig,
     pub ollama: OllamaConfig,
     pub ip_intel: ClientIpIntelConfig,
+    pub pre_scoring: ClientPreScoringConfig,
     pub exclusion_rules: Vec<ExclusionRule>,
     pub updated_at: Option<String>,
 }
@@ -769,6 +969,7 @@ impl From<&ServerConfig> for ClientServerConfig {
             wazuh: ClientWazuhConfig::from(&c.wazuh),
             ollama: c.ollama.clone(),
             ip_intel: ClientIpIntelConfig::from(&c.ip_intel),
+            pre_scoring: ClientPreScoringConfig::from(&c.pre_scoring),
             exclusion_rules: c.exclusion_rules.clone(),
             updated_at: c.updated_at.clone(),
         }
@@ -822,6 +1023,14 @@ pub struct TriageGroup {
     pub last_seen: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ip_intel: Vec<IpIntelSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_score_route: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub score_signals: Vec<ScoreSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_version: Option<String>,
     #[serde(default)]
     pub alerts: Vec<AlertWrapper>,
 }
@@ -883,6 +1092,12 @@ pub struct WorkerStatus {
     #[serde(default)]
     pub last_analyzed_count: usize,
     #[serde(default)]
+    pub pre_direct_count: usize,
+    #[serde(default)]
+    pub pre_dropped_count: usize,
+    #[serde(default)]
+    pub embedding_dedup_saved: usize,
+    #[serde(default)]
     pub next_poll_at: Option<String>,
 }
 
@@ -912,6 +1127,9 @@ pub struct WorkerStatusSnapshot {
     pub last_batch_count: usize,
     pub last_excluded_count: usize,
     pub last_analyzed_count: usize,
+    pub pre_direct_count: usize,
+    pub pre_dropped_count: usize,
+    pub embedding_dedup_saved: usize,
     pub next_poll_at: Option<String>,
     pub worker_enabled: bool,
     pub ai_enabled: bool,
@@ -919,6 +1137,74 @@ pub struct WorkerStatusSnapshot {
     pub unanalyzed_count: usize,
     pub ollama_configured: bool,
     pub wazuh_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreDroppedEntry {
+    pub key: String,
+    pub tenant: String,
+    pub rule_id: String,
+    pub rule_description: String,
+    pub max_rule_level: i64,
+    pub score: i32,
+    #[serde(default)]
+    pub signals: Vec<ScoreSignal>,
+    pub count: usize,
+    #[serde(default)]
+    pub sample_agent: String,
+    #[serde(default)]
+    pub sample_ip: String,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_alerts: Vec<AlertWrapper>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreDroppedDetailResponse {
+    pub ok: bool,
+    pub entry: PreDroppedEntry,
+    pub alerts: Vec<AlertWrapper>,
+    pub fetched_from_wazuh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingDedupEntry {
+    pub key: String,
+    pub tenant: String,
+    pub representative_rule_id: String,
+    #[serde(default)]
+    pub representative_desc: String,
+    pub merged_rule_id: String,
+    #[serde(default)]
+    pub merged_desc: String,
+    #[serde(default)]
+    pub similarity: f64,
+    pub merged_candidates: usize,
+    pub merged_alerts: usize,
+    #[serde(default)]
+    pub sample_agent: String,
+    #[serde(default)]
+    pub sample_ip: String,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_alerts: Vec<AlertWrapper>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingDedupDetailResponse {
+    pub ok: bool,
+    pub entry: EmbeddingDedupEntry,
+    pub alerts: Vec<AlertWrapper>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -938,6 +1224,12 @@ pub struct TriageState {
     pub case_created_alert_ids: Vec<String>,
     #[serde(default)]
     pub excluded_alert_map: BTreeMap<String, ExcludedAlertEntry>,
+    #[serde(default)]
+    pub pre_dropped_summary: BTreeMap<String, PreDroppedEntry>,
+    #[serde(default)]
+    pub embedding_dedup_summary: BTreeMap<String, EmbeddingDedupEntry>,
+    #[serde(default)]
+    pub rule_agent_daily_counts: BTreeMap<String, BTreeMap<String, usize>>,
     #[serde(default)]
     pub worker_status: WorkerStatus,
 }
@@ -1182,6 +1474,10 @@ pub struct StatsSummary {
     pub total_handled_alerts: usize,
     pub ai_triaged_alerts: usize,
     pub excluded_alerts: usize,
+    #[serde(default)]
+    pub pre_dropped_alerts: usize,
+    #[serde(default)]
+    pub embedding_dedup_saved_total: usize,
     pub case_alerts: usize,
     pub cases_created: usize,
     pub dismissed_alerts: usize,
@@ -1199,6 +1495,10 @@ pub struct TriageStatsResponse {
     pub verdicts: StatsVerdicts,
     pub per_tenant: Vec<TenantStatRow>,
     pub top_excluded_rules: Vec<ExcludedRuleHit>,
+    #[serde(default)]
+    pub pre_dropped_entries: Vec<PreDroppedEntry>,
+    #[serde(default)]
+    pub embedding_dedup_entries: Vec<EmbeddingDedupEntry>,
     pub worker_enabled: bool,
     pub ai_enabled: bool,
     pub worker_status: WorkerStatusSnapshot,
@@ -1281,6 +1581,9 @@ pub struct CandidateBucket {
     pub alerts: Vec<AlertWrapper>,
     pub samples: Vec<CandidateSample>,
     pub ip_intel: Vec<IpIntelSummary>,
+    pub pre_score: Option<i32>,
+    pub pre_score_route: Option<String>,
+    pub score_signals: Vec<ScoreSignal>,
     pub agent_keys: std::collections::HashSet<String>,
     pub ip_keys: std::collections::HashSet<String>,
     pub sample_keys: std::collections::HashSet<String>,
@@ -1365,6 +1668,8 @@ pub struct AiEvalSummary {
     pub accuracy_pct: f64,
     pub avg_score: f64,
     pub tp_precision_pct: f64,
+    pub tp_recall_pct: f64,
+    pub escalation_recall_pct: f64,
     pub false_negative_count: usize,
     pub false_positive_overcall_count: usize,
 }
@@ -1378,6 +1683,8 @@ pub struct AiEvalModelRow {
     pub incorrect: usize,
     pub accuracy_pct: f64,
     pub avg_score: f64,
+    pub tp_recall_pct: f64,
+    pub escalation_recall_pct: f64,
     pub false_negatives: usize,
     pub false_positives: usize,
 }

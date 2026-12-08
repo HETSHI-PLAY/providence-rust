@@ -67,6 +67,7 @@ async fn main_page_and_whitelisted_assets_are_served() {
         "/live",
         "/history",
         "/exclusions",
+        "/prescoring",
         "/stats",
         "/evaluations",
         "/settings",

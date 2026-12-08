@@ -121,12 +121,13 @@
     evalModalCtx: null,
     lastFocusEvalModal: null,
     settingsTab: 'wazuh',
+    preScoreTab: 'dropped',
+    preScoreSearch: '',
     exViewMode: 'canvas',
     exSelectedRuleId: null,
     drawerGroupId: null,
     drawerIsBatch24h: false,
     drawerAlertIdx: 0,
-    quickB24Range: '24h',
     sse: null,
     sseReconnectTimer: null,
     sseRetryMs: 2000,
@@ -1103,7 +1104,8 @@
 
     if ($('#stat-ai-triaged')) $('#stat-ai-triaged').textContent = String(s.aiTriagedAlerts || 0);
     if ($('#stat-total-handled')) {
-      $('#stat-total-handled').textContent = `Total masuk: ${s.totalHandledAlerts || 0} alert (${s.aiTriagedAlerts || 0} AI + ${s.excludedAlerts || 0} Exclude)`;
+      const preSkipPart = (s.preDroppedAlerts || 0) > 0 ? ` + ${s.preDroppedAlerts} Pre-Skip` : '';
+      $('#stat-total-handled').textContent = `Total masuk: ${s.totalHandledAlerts || 0} alert (${s.aiTriagedAlerts || 0} AI + ${s.excludedAlerts || 0} Exclude${preSkipPart})`;
     }
     if ($('#stat-case-count')) $('#stat-case-count').textContent = String(s.casesCreated || 0);
     if ($('#stat-case-alerts')) $('#stat-case-alerts').textContent = `${s.caseAlerts || 0} alert tergabung dalam case`;
@@ -1180,6 +1182,46 @@
         }
       }
     }
+
+    const pdPill = $('#stat-pre-dropped-pill');
+    if (pdPill) {
+      const totalPd = Number(s.preDroppedAlerts || 0);
+      pdPill.textContent = `${totalPd} alert`;
+      pdPill.className = totalPd > 0 ? 'sync-pill' : 'sync-pill idle';
+    }
+    const pdBody = $('#stats-predrop-tbody');
+    const pdEmpty = $('#stats-predrop-empty');
+    if (pdBody && pdEmpty) {
+      pdBody.innerHTML = '';
+      const rows = Array.isArray(data.preDroppedEntries) ? data.preDroppedEntries : [];
+      if (!rows.length) {
+        pdEmpty.hidden = false;
+      } else {
+        pdEmpty.hidden = true;
+        for (const r of rows) {
+          const tr = document.createElement('tr');
+          const sigTxt = Array.isArray(r.signals) && r.signals.length
+            ? r.signals.map((sig) => `${sig.label} (${sig.weight >= 0 ? '+' : ''}${sig.weight})`).join(', ')
+            : 'Tidak ada sinyal pemicu';
+          const sampleParts = [r.sampleAgent, r.sampleIp].filter(Boolean).join(' · ') || '—';
+          const desc = r.ruleDescription ? ` · ${r.ruleDescription}` : '';
+          tr.innerHTML = `
+            <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
+            <td><span class="mono">${B.esc(r.ruleId || '—')}</span>${B.esc(desc)}</td>
+            <td class="mono">Lv ${Number(r.maxRuleLevel || 0)}</td>
+            <td><span class="chip" title="${B.esc(sigTxt)}">Skor ${Number(r.score || 0)}</span> <span class="field-hint">${B.esc(sigTxt)}</span></td>
+            <td class="mono">${Number(r.count || 0)}</td>
+            <td class="mono">${B.esc(sampleParts)}</td>
+            <td class="mono">${r.lastSeen ? B.esc(B.fmtWib(r.lastSeen)) : '—'}</td>
+            <td><button type="button" class="btn ghost btn-xs ps-act-drop-inspect">Lihat Alert</button></td>
+          `;
+          tr.querySelector('.ps-act-drop-inspect')?.addEventListener('click', (e) => {
+            openPreDroppedInspector(r, 'triage-stats', e.currentTarget);
+          });
+          pdBody.appendChild(tr);
+        }
+      }
+    }
   }
 
   async function fetchTriageStats(silent = false) {
@@ -1189,10 +1231,356 @@
         triageState.statsData = res;
         renderTriageStats(res);
         renderDashboardTelemetry();
+        renderPreScoringResultsPage();
         if (!$('#view-triage-exclusions')?.hidden) renderExclusionsPage();
       }
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat statistik triage', body: err.message });
+    }
+  }
+
+  async function openPreDroppedInspector(entry, returnView = 'triage-prescoring', triggerBtn = null) {
+    if (!entry?.key) return;
+    const prevText = triggerBtn?.textContent || 'Lihat Alert';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Memuat…';
+    }
+    try {
+      const res = await B.apiFetch(`/api/triage/prescoring/dropped?key=${encodeURIComponent(entry.key)}`);
+      const alerts = Array.isArray(res?.alerts) ? res.alerts : [];
+      if (!alerts.length) {
+        B.toast({
+          type: 'info',
+          title: 'Belum ada sampel log untuk rule ini',
+          body: 'Tarik alert ulang atau periksa menu Live Wazuh untuk log mentahnya.',
+        });
+        return;
+      }
+      const desc = entry.ruleDescription || 'Skor di bawah Zona Abu-abu';
+      openAlertInspector({
+        source: 'history',
+        returnView,
+        title: `Pre-Skip: Rule ${entry.ruleId || '—'} — ${desc}`,
+        tenant: entry.tenant || 'unknown',
+        badges: [
+          { text: `Pre-Skip (Skor ${Number(entry.score || 0)})`, cls: 'verdict-review' },
+          { text: `Lv ${Number(entry.maxRuleLevel || 0)}`, cls: 'mode-reporting' },
+          { text: `${alerts.length} dari ${Number(entry.count || alerts.length)} alert`, cls: 'mode-reporting' },
+        ],
+        alerts,
+      });
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal memuat alert Pre-Skip', body: err.message });
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
+    }
+  }
+
+  async function openEmbeddingDedupInspector(entry, returnView = 'triage-prescoring', triggerBtn = null) {
+    if (!entry || !entry.key) return;
+    const prevText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Memuat…';
+    }
+    try {
+      const res = await B.apiFetch(`/api/triage/prescoring/dedup?key=${encodeURIComponent(entry.key)}`);
+      const alerts = Array.isArray(res?.alerts) ? res.alerts : [];
+      if (!alerts.length) {
+        B.toast({
+          type: 'info',
+          title: 'Belum ada sampel log untuk entri dedup ini',
+          body: 'Tarik alert ulang saat fitur dedup bge-m3 aktif untuk menangkap sampel log.',
+        });
+        return;
+      }
+      const simPct = (Number(entry.similarity || 0) * 100).toFixed(1);
+      const mergedLbl = entry.mergedDesc ? `${entry.mergedRuleId || '—'} (${entry.mergedDesc})` : (entry.mergedRuleId || '—');
+      const repLbl = entry.representativeDesc ? `${entry.representativeRuleId || '—'} (${entry.representativeDesc})` : (entry.representativeRuleId || '—');
+      openAlertInspector({
+        source: 'history',
+        returnView,
+        title: `Dedup bge-m3: Rule ${mergedLbl} → ${repLbl}`,
+        tenant: entry.tenant || 'unknown',
+        badges: [
+          { text: 'Dedup bge-m3', cls: 'mode-reporting' },
+          { text: `Sim ${simPct}%`, cls: 'verdict-review' },
+          { text: `${Number(entry.mergedCandidates || 0)} kandidat · ${Number(entry.mergedAlerts || 0)} alert digabung`, cls: 'mode-reporting' },
+        ],
+        alerts,
+      });
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal memuat alert Dedup', body: err.message });
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
+    }
+  }
+
+  function renderPreScoringResultsPage() {
+    const psCfg = triageState.config?.preScoring || {};
+    const psEnabled = Boolean(psCfg.enabled);
+    const directThresh = Number(psCfg.directSelectThreshold ?? 5);
+    const greyMin = Number(psCfg.greyZoneMin ?? 2);
+    const ws = triageState.snapshot?.workerStatus || triageState.overview?.workerStatus || {};
+    const allGroups = triageState.snapshot?.groups || [];
+    const allDropped = triageState.statsData?.preDroppedEntries || [];
+    const allDedup = triageState.statsData?.embeddingDedupEntries || [];
+
+    const tf = String(triageState.tenantFilter || '').trim().toLowerCase();
+    const q = String(triageState.preScoreSearch || '').trim().toLowerCase();
+
+    const sigSummaryText = (signals) => (
+      Array.isArray(signals) && signals.length
+        ? signals.map((s) => `${s.label} (${s.weight >= 0 ? '+' : ''}${s.weight})`).join(', ')
+        : 'Tidak ada sinyal pemicu'
+    );
+
+    const matchGroup = (g) => {
+      if (tf && String(g.tenant_mapped || '').trim().toLowerCase() !== tf) return false;
+      if (!q) return true;
+      const hay = [
+        g.tenant_mapped,
+        g.incident_title,
+        g.ai_reasoning,
+        ...(g.rule_ids || []),
+        ...(g.source_ips || []),
+        ...(g.agents || []).map((a) => a.name),
+        ...(g.score_signals || []).map((s) => `${s.label} ${s.detail}`),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    };
+
+    const matchDrop = (r) => {
+      if (tf && String(r.tenant || '').trim().toLowerCase() !== tf) return false;
+      if (!q) return true;
+      const hay = [
+        r.tenant,
+        r.ruleId,
+        r.ruleDescription,
+        r.sampleAgent,
+        r.sampleIp,
+        ...(r.signals || []).map((s) => `${s.label} ${s.detail}`),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    };
+
+    const matchDedup = (r) => {
+      if (tf && String(r.tenant || '').trim().toLowerCase() !== tf) return false;
+      if (!q) return true;
+      const hay = [
+        r.tenant,
+        r.representativeRuleId,
+        r.representativeDesc,
+        r.mergedRuleId,
+        r.mergedDesc,
+        r.sampleAgent,
+        r.sampleIp,
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    };
+
+    const directGroups = allGroups.filter((g) => g.pre_score_route === 'direct_select' && matchGroup(g));
+    const greyGroups = allGroups.filter((g) => g.pre_score_route === 'grey_zone' && matchGroup(g));
+    const droppedRows = allDropped.filter(matchDrop);
+    const dedupRows = allDedup.filter(matchDedup);
+
+    const sumGroupAlerts = (list) => list.reduce((acc, g) => acc + Number(g.alert_count || g.alerts?.length || 0), 0);
+    const directAlerts = sumGroupAlerts(directGroups);
+    const greyAlerts = sumGroupAlerts(greyGroups);
+    const droppedAlerts = droppedRows.reduce((acc, r) => acc + Number(r.count || 0), 0);
+    const dedupSavedTotal = dedupRows.reduce((acc, r) => acc + Number(r.mergedCandidates || 0), 0);
+    const dedupAlertsTotal = dedupRows.reduce((acc, r) => acc + Number(r.mergedAlerts || 0), 0);
+    const totalBadge = directGroups.length + droppedAlerts + dedupSavedTotal;
+
+    const sideBadge = $('#tab-triage-prescoring-count');
+    if (sideBadge) {
+      sideBadge.textContent = String(totalBadge);
+      sideBadge.classList.toggle('has-pending', totalBadge > 0);
+    }
+
+    const viewEl = $('#view-triage-prescoring');
+    if (!viewEl) return;
+
+    const statusPill = $('#ps-res-status-pill');
+    if (statusPill) {
+      statusPill.textContent = psEnabled ? 'Pre-Scoring Aktif' : 'Pre-Scoring Nonaktif';
+      statusPill.className = psEnabled ? 'sync-pill' : 'sync-pill idle';
+    }
+    if ($('#ps-res-thresholds')) {
+      $('#ps-res-thresholds').textContent = `Bypass >= ${directThresh} · Zona Abu-abu >= ${greyMin}`;
+    }
+
+    if ($('#ps-kpi-direct-val')) $('#ps-kpi-direct-val').textContent = String(directGroups.length);
+    if ($('#ps-kpi-direct-sub')) $('#ps-kpi-direct-sub').textContent = `${directAlerts} alert langsung True Positive`;
+    if ($('#ps-kpi-grey-val')) $('#ps-kpi-grey-val').textContent = String(greyGroups.length);
+    if ($('#ps-kpi-grey-sub')) $('#ps-kpi-grey-sub').textContent = `${greyAlerts} alert diteruskan ke AI`;
+    if ($('#ps-kpi-dropped-val')) $('#ps-kpi-dropped-val').textContent = String(droppedAlerts);
+    if ($('#ps-kpi-dropped-sub')) $('#ps-kpi-dropped-sub').textContent = `${droppedRows.length} pola rule tercatat`;
+    const dedupKpiVal = dedupSavedTotal || Number(ws.embeddingDedupSaved || 0);
+    if ($('#ps-kpi-dedup-val')) $('#ps-kpi-dedup-val').textContent = String(dedupKpiVal);
+    if ($('#ps-kpi-dedup-sub')) {
+      $('#ps-kpi-dedup-sub').textContent = dedupRows.length > 0
+        ? `${dedupRows.length} pasangan rule · ${dedupAlertsTotal} alert digabung`
+        : 'Belum ada kandidat digabung';
+    }
+
+    if ($('#ps-tab-count-direct')) $('#ps-tab-count-direct').textContent = String(directGroups.length);
+    if ($('#ps-tab-count-dropped')) $('#ps-tab-count-dropped').textContent = String(droppedAlerts);
+    if ($('#ps-tab-count-grey')) $('#ps-tab-count-grey').textContent = String(greyGroups.length);
+    if ($('#ps-tab-count-dedup')) $('#ps-tab-count-dedup').textContent = String(dedupSavedTotal);
+
+    const activeTab = ['direct', 'dropped', 'grey', 'dedup'].includes(triageState.preScoreTab) ? triageState.preScoreTab : 'dropped';
+    document.querySelectorAll('.ps-res-tab-btn[data-ps-tab]').forEach((btn) => {
+      const on = btn.dataset.psTab === activeTab;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+    if ($('#ps-panel-direct')) $('#ps-panel-direct').hidden = activeTab !== 'direct';
+    if ($('#ps-panel-dropped')) $('#ps-panel-dropped').hidden = activeTab !== 'dropped';
+    if ($('#ps-panel-grey')) $('#ps-panel-grey').hidden = activeTab !== 'grey';
+    if ($('#ps-panel-dedup')) $('#ps-panel-dedup').hidden = activeTab !== 'dedup';
+
+    if (viewEl.hidden) return;
+
+    const dBody = $('#ps-direct-tbody');
+    const dEmpty = $('#ps-direct-empty');
+    if (dBody && dEmpty) {
+      dBody.innerHTML = '';
+      dEmpty.hidden = directGroups.length > 0;
+      for (const g of directGroups) {
+        const tr = document.createElement('tr');
+        const sigTxt = sigSummaryText(g.score_signals);
+        const rules = (g.rule_ids || []).join(', ') || '—';
+        const sampleHost = (g.agents || [])[0]?.name || '—';
+        const sampleIp = (g.source_ips || [])[0] || '';
+        const hostIp = sampleIp ? `${sampleHost} · ${sampleIp}` : sampleHost;
+        const cnt = Number(g.alert_count || g.alerts?.length || 0);
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(g.tenant_mapped || 'unknown')}</span></td>
+          <td><strong>${B.esc(g.incident_title || 'True Positive (Pre-Scoring)')}</strong><div class="field-hint mono">Rule ${B.esc(rules)}</div></td>
+          <td class="mono">Lv ${Number(g.max_rule_level || 0)}</td>
+          <td><span class="chip verdict-tp" title="${B.esc(sigTxt)}">Skor ${Number(g.pre_score || 0) >= 0 ? `+${Number(g.pre_score || 0)}` : Number(g.pre_score || 0)}</span> <span class="field-hint">${B.esc(sigTxt)}</span></td>
+          <td class="mono">${cnt}</td>
+          <td class="mono">${B.esc(hostIp)}</td>
+          <td>
+            <div class="ps-res-actions">
+              <button type="button" class="btn ghost btn-xs ps-act-inspect" data-gid="${B.esc(g.group_id)}">Lihat Alert</button>
+              <button type="button" class="btn ghost btn-xs ps-act-log" data-gid="${B.esc(g.group_id)}">Quick Log</button>
+              <button type="button" class="btn primary btn-xs ps-act-promote" data-gid="${B.esc(g.group_id)}">Buat Case</button>
+            </div>
+          </td>
+        `;
+        tr.querySelector('.ps-act-inspect')?.addEventListener('click', () => {
+          openAlertInspector({ source: 'queue', returnView: 'triage-prescoring', groupId: g.group_id });
+        });
+        tr.querySelector('.ps-act-log')?.addEventListener('click', () => openTriageDrawer(g.group_id, false));
+        tr.querySelector('.ps-act-promote')?.addEventListener('click', () => {
+          promoteFromTriage({ groupId: g.group_id, workspace: B.getActiveWorkspace(), resetWatermark: false, isBatch24h: false });
+        });
+        dBody.appendChild(tr);
+      }
+    }
+
+    const pBody = $('#ps-dropped-tbody');
+    const pEmpty = $('#ps-dropped-empty');
+    if (pBody && pEmpty) {
+      pBody.innerHTML = '';
+      pEmpty.hidden = droppedRows.length > 0;
+      for (const r of droppedRows) {
+        const tr = document.createElement('tr');
+        const sigTxt = sigSummaryText(r.signals);
+        const sampleParts = [r.sampleAgent, r.sampleIp].filter(Boolean).join(' · ') || '—';
+        const desc = r.ruleDescription ? ` · ${r.ruleDescription}` : '';
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
+          <td><span class="mono">${B.esc(r.ruleId || '—')}</span>${B.esc(desc)}</td>
+          <td class="mono">Lv ${Number(r.maxRuleLevel || 0)}</td>
+          <td><span class="chip" title="${B.esc(sigTxt)}">Skor ${Number(r.score || 0)}</span> <span class="field-hint">${B.esc(sigTxt)}</span></td>
+          <td class="mono">${Number(r.count || 0)}</td>
+          <td class="mono">${B.esc(sampleParts)}</td>
+          <td class="mono">${r.lastSeen ? B.esc(B.fmtWib(r.lastSeen)) : '—'}</td>
+          <td><button type="button" class="btn ghost btn-xs ps-act-drop-inspect">Lihat Alert</button></td>
+        `;
+        tr.querySelector('.ps-act-drop-inspect')?.addEventListener('click', (e) => {
+          openPreDroppedInspector(r, 'triage-prescoring', e.currentTarget);
+        });
+        pBody.appendChild(tr);
+      }
+    }
+
+    const gBody = $('#ps-grey-tbody');
+    const gEmpty = $('#ps-grey-empty');
+    if (gBody && gEmpty) {
+      gBody.innerHTML = '';
+      gEmpty.hidden = greyGroups.length > 0;
+      for (const g of greyGroups) {
+        const tr = document.createElement('tr');
+        const sigTxt = sigSummaryText(g.score_signals);
+        const rules = (g.rule_ids || []).join(', ') || '—';
+        const cnt = Number(g.alert_count || g.alerts?.length || 0);
+        const vCls = g.verdict === 'TRUE_POSITIVE' ? 'verdict-tp' : (g.verdict === 'FALSE_POSITIVE' ? 'verdict-fp' : 'verdict-review');
+        const vLbl = g.verdict === 'TRUE_POSITIVE' ? 'True Positive' : (g.verdict === 'FALSE_POSITIVE' ? 'False Positive' : 'Perlu Ditinjau');
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(g.tenant_mapped || 'unknown')}</span></td>
+          <td><strong>${B.esc(g.incident_title || 'Security Incident')}</strong><div class="field-hint mono">Rule ${B.esc(rules)} · Lv ${Number(g.max_rule_level || 0)}</div></td>
+          <td><span class="chip mode-reporting" title="${B.esc(sigTxt)}">Skor +${Number(g.pre_score || 0)}</span> <span class="field-hint">${B.esc(sigTxt)}</span></td>
+          <td><span class="chip ${vCls}">${vLbl}</span></td>
+          <td class="field-hint">${B.esc(g.ai_reasoning || '—')}</td>
+          <td class="mono">${cnt}</td>
+          <td>
+            <div class="ps-res-actions">
+              <button type="button" class="btn ghost btn-xs ps-act-inspect" data-gid="${B.esc(g.group_id)}">Lihat Alert</button>
+              <button type="button" class="btn ghost btn-xs ps-act-log" data-gid="${B.esc(g.group_id)}">Quick Log</button>
+              <button type="button" class="btn primary btn-xs ps-act-promote" data-gid="${B.esc(g.group_id)}">Buat Case</button>
+            </div>
+          </td>
+        `;
+        tr.querySelector('.ps-act-inspect')?.addEventListener('click', () => {
+          openAlertInspector({ source: 'queue', returnView: 'triage-prescoring', groupId: g.group_id });
+        });
+        tr.querySelector('.ps-act-log')?.addEventListener('click', () => openTriageDrawer(g.group_id, false));
+        tr.querySelector('.ps-act-promote')?.addEventListener('click', () => {
+          promoteFromTriage({ groupId: g.group_id, workspace: B.getActiveWorkspace(), resetWatermark: false, isBatch24h: false });
+        });
+        gBody.appendChild(tr);
+      }
+    }
+
+    const dedupBody = $('#ps-dedup-tbody');
+    const dedupEmpty = $('#ps-dedup-empty');
+    if (dedupBody && dedupEmpty) {
+      dedupBody.innerHTML = '';
+      dedupEmpty.hidden = dedupRows.length > 0;
+      for (const r of dedupRows) {
+        const tr = document.createElement('tr');
+        const simPct = (Number(r.similarity || 0) * 100).toFixed(1);
+        const mergedDesc = r.mergedDesc ? ` · ${r.mergedDesc}` : '';
+        const repDesc = r.representativeDesc ? ` · ${r.representativeDesc}` : '';
+        const sampleParts = [r.sampleAgent, r.sampleIp].filter(Boolean).join(' · ') || '—';
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
+          <td>
+            <div><span class="mono">${B.esc(r.mergedRuleId || '—')}</span>${B.esc(mergedDesc)}</div>
+            <div class="field-hint">→ Gabung ke Rule <span class="mono">${B.esc(r.representativeRuleId || '—')}</span>${B.esc(repDesc)}</div>
+          </td>
+          <td><span class="chip verdict-review">${B.esc(simPct)}%</span></td>
+          <td class="mono">${Number(r.mergedCandidates || 0)}x · ${Number(r.mergedAlerts || 0)} alert</td>
+          <td class="mono">${B.esc(sampleParts)}</td>
+          <td class="mono">${r.lastSeen ? B.esc(B.fmtWib(r.lastSeen)) : '—'}</td>
+          <td><button type="button" class="btn ghost btn-xs ps-act-dedup-inspect">Lihat Alert</button></td>
+        `;
+        tr.querySelector('.ps-act-dedup-inspect')?.addEventListener('click', (e) => {
+          openEmbeddingDedupInspector(r, 'triage-prescoring', e.currentTarget);
+        });
+        dedupBody.appendChild(tr);
+      }
     }
   }
 
@@ -1205,6 +1593,8 @@
     const acc = Number(sum.accuracyPct || 0);
     const avgScore = Number(sum.avgScore || 0);
     const tpPrec = Number(sum.tpPrecisionPct || 0);
+    const tpRecall = Number(sum.tpRecallPct || 0);
+    const escRecall = Number(sum.escalationRecallPct || 0);
     const fnCount = Number(sum.falseNegativeCount || 0);
     const fpOver = Number(sum.falsePositiveOvercallCount || 0);
 
@@ -1221,6 +1611,8 @@
     if ($('#eval-kpi-score-sub')) $('#eval-kpi-score-sub').textContent = total > 0 ? `Dari ${total} evaluasi analis` : 'Skala kualitas 1–5 dari analis';
     if ($('#eval-kpi-tp-prec')) $('#eval-kpi-tp-prec').textContent = `${tpPrec}%`;
     if ($('#eval-kpi-fp-over-sub')) $('#eval-kpi-fp-over-sub').textContent = `${fpOver} overcall (TP salah)`;
+    if ($('#eval-kpi-recall')) $('#eval-kpi-recall').textContent = `${escRecall}%`;
+    if ($('#eval-kpi-recall-sub')) $('#eval-kpi-recall-sub').textContent = `Strict TP Recall: ${tpRecall}% · Target >= 95%`;
     if ($('#eval-kpi-fn')) $('#eval-kpi-fn').textContent = String(fnCount);
     if ($('#eval-kpi-fn-sub')) $('#eval-kpi-fn-sub').textContent = `${fnCount} dikoreksi jadi True Positive`;
 
@@ -1257,6 +1649,7 @@
             <td class="mono">${r.correct}</td>
             <td class="mono">${r.incorrect}</td>
             <td><span class="eval-status-badge ${r.accuracyPct >= 80 ? 'is-ok' : 'is-fix'}">${r.accuracyPct}%</span></td>
+            <td><span class="eval-status-badge ${Number(r.escalationRecallPct || 0) >= 95 ? 'is-ok' : 'is-fix'}" title="Strict TP Recall: ${Number(r.tpRecallPct || 0)}%">${Number(r.escalationRecallPct || 0)}%</span></td>
             <td><span class="eval-score-badge">${Number(r.avgScore || 0).toFixed(2)}</span></td>
           `;
           mBody.appendChild(tr);
@@ -1535,7 +1928,7 @@
   }
 
   function switchSettingsSubTab(tab) {
-    const mode = (tab === 'ollama' || tab === 'diptera' || tab === 'ipintel') ? tab : 'wazuh';
+    const mode = (tab === 'ollama' || tab === 'diptera' || tab === 'ipintel' || tab === 'prescoring') ? tab : 'wazuh';
     triageState.settingsTab = mode;
     $('#set-mode-wazuh')?.classList.toggle('active', mode === 'wazuh');
     $('#set-mode-wazuh')?.setAttribute('aria-pressed', String(mode === 'wazuh'));
@@ -1545,11 +1938,14 @@
     $('#set-mode-diptera')?.setAttribute('aria-pressed', String(mode === 'diptera'));
     $('#set-mode-ipintel')?.classList.toggle('active', mode === 'ipintel');
     $('#set-mode-ipintel')?.setAttribute('aria-pressed', String(mode === 'ipintel'));
+    $('#set-mode-prescoring')?.classList.toggle('active', mode === 'prescoring');
+    $('#set-mode-prescoring')?.setAttribute('aria-pressed', String(mode === 'prescoring'));
 
     if ($('#settings-wazuh-panel')) $('#settings-wazuh-panel').hidden = mode !== 'wazuh';
     if ($('#settings-ollama-panel')) $('#settings-ollama-panel').hidden = mode !== 'ollama';
     if ($('#settings-diptera-panel')) $('#settings-diptera-panel').hidden = mode !== 'diptera';
     if ($('#settings-ipintel-panel')) $('#settings-ipintel-panel').hidden = mode !== 'ipintel';
+    if ($('#settings-prescoring-panel')) $('#settings-prescoring-panel').hidden = mode !== 'prescoring';
     if (!triageState.config) loadTriageConfig();
   }
 
@@ -1627,8 +2023,36 @@
     if ($('#trg-ipintel-max-prompt')) $('#trg-ipintel-max-prompt').value = String(ipi.maxPromptIps ?? 5);
     syncIpIntelModeUi(ipIntelMode);
 
+    const ps = cfg.preScoring || {};
+    if ($('#trg-ps-enabled')) $('#trg-ps-enabled').checked = Boolean(ps.enabled);
+    if ($('#trg-ps-rules-version')) $('#trg-ps-rules-version').value = ps.rulesVersion || 'v1.0';
+    if ($('#trg-ps-direct-thresh')) $('#trg-ps-direct-thresh').value = String(ps.directSelectThreshold ?? 5);
+    if ($('#trg-ps-grey-min')) $('#trg-ps-grey-min').value = String(ps.greyZoneMin ?? 2);
+    if ($('#trg-ps-w-sev')) $('#trg-ps-w-sev').value = String(ps.weightHighSeverity ?? 3);
+    if ($('#trg-ps-w-ioc')) $('#trg-ps-w-ioc').value = String(ps.weightIocMatch ?? 3);
+    if ($('#trg-ps-w-mitre')) $('#trg-ps-w-mitre').value = String(ps.weightMitrePriority ?? 2);
+    if ($('#trg-ps-w-agent')) $('#trg-ps-w-agent').value = String(ps.weightCriticalAgent ?? 2);
+    if ($('#trg-ps-w-spike')) $('#trg-ps-w-spike').value = String(ps.weightFrequencySpike ?? 2);
+    if ($('#trg-ps-spike-mult')) $('#trg-ps-spike-mult').value = String(ps.spikeMultiplier ?? 3.0);
+    if ($('#trg-ps-w-noise')) $('#trg-ps-w-noise').value = String(ps.weightKnownNoise ?? -3);
+    if ($('#trg-ps-mitre-list')) $('#trg-ps-mitre-list').value = Array.isArray(ps.priorityMitreTechniques) ? ps.priorityMitreTechniques.join(', ') : '';
+    if ($('#trg-ps-critical-agents')) $('#trg-ps-critical-agents').value = Array.isArray(ps.criticalAgents) ? ps.criticalAgents.join(', ') : '';
+    if ($('#trg-ps-known-noise')) $('#trg-ps-known-noise').value = Array.isArray(ps.knownNoiseRuleIds) ? ps.knownNoiseRuleIds.join(', ') : '';
+    if ($('#trg-ps-misp-enabled')) $('#trg-ps-misp-enabled').checked = Boolean(ps.mispEnabled);
+    if ($('#trg-ps-misp-url')) $('#trg-ps-misp-url').value = ps.mispUrl || '';
+    if ($('#trg-ps-misp-key')) {
+      $('#trg-ps-misp-key').value = '';
+      $('#trg-ps-misp-key').placeholder = ps.mispHasApiKey ? 'Tersimpan aman di server (isi hanya untuk ganti)' : 'Masukkan Auth Key MISP';
+    }
+    if ($('#trg-ps-misp-insecure')) $('#trg-ps-misp-insecure').checked = ps.mispAllowSelfSigned !== false;
+    if ($('#trg-ps-misp-ttl')) $('#trg-ps-misp-ttl').value = String(ps.mispCacheTtlSec ?? 3600);
+    if ($('#trg-ps-emb-enabled')) $('#trg-ps-emb-enabled').checked = Boolean(ps.embeddingDedupEnabled);
+    if ($('#trg-ps-emb-model')) $('#trg-ps-emb-model').value = ps.embeddingModel || 'bge-m3';
+    if ($('#trg-ps-emb-thresh')) $('#trg-ps-emb-thresh').value = String(ps.embeddingSimilarityThreshold ?? 0.90);
+
     triageState.exclusions = Array.isArray(cfg.exclusionRules) ? cfg.exclusionRules : [];
     setSettingsDirty(false);
+    renderSetupReadinessBar();
     renderSidebarTenants();
     renderExclusionsPage();
     updateWorkerButtonsUi();
@@ -1761,11 +2185,13 @@
     const ollamaPayload = buildOllamaConfigPayload();
     const dipteraPayload = buildDipteraConfigPayload();
     const ipIntelPayload = buildIpIntelConfigPayload();
+    const preScoringPayload = buildPreScoringConfigPayload();
     const payload = {
       ...wazuhPayload,
       ...ollamaPayload,
       ...dipteraPayload,
       ...ipIntelPayload,
+      ...preScoringPayload,
     };
     const btn = $('#btn-save-all-settings');
     if (btn) btn.disabled = true;
@@ -1937,6 +2363,73 @@
     const passVal = $('#trg-ipintel-pass')?.value || '';
     if (passVal) ipIntel.pgPassword = passVal;
     return { ipIntel };
+  }
+
+  function buildPreScoringConfigPayload() {
+    const splitList = (sel) => [...new Set(String($(sel)?.value || '').split(/[\n,]+/).map((s) => s.trim()).filter(Boolean))];
+    const preScoring = {
+      enabled: Boolean($('#trg-ps-enabled')?.checked),
+      rulesVersion: ($('#trg-ps-rules-version')?.value || 'v1.0').trim() || 'v1.0',
+      directSelectThreshold: parseNumOr($('#trg-ps-direct-thresh')?.value, 5),
+      greyZoneMin: parseNumOr($('#trg-ps-grey-min')?.value, 2),
+      weightHighSeverity: parseNumOr($('#trg-ps-w-sev')?.value, 3),
+      weightIocMatch: parseNumOr($('#trg-ps-w-ioc')?.value, 3),
+      weightMitrePriority: parseNumOr($('#trg-ps-w-mitre')?.value, 2),
+      weightCriticalAgent: parseNumOr($('#trg-ps-w-agent')?.value, 2),
+      weightFrequencySpike: parseNumOr($('#trg-ps-w-spike')?.value, 2),
+      weightKnownNoise: parseNumOr($('#trg-ps-w-noise')?.value, -3),
+      spikeMultiplier: parseNumOr($('#trg-ps-spike-mult')?.value, 3.0),
+      priorityMitreTechniques: splitList('#trg-ps-mitre-list').map((s) => s.toUpperCase()),
+      criticalAgents: splitList('#trg-ps-critical-agents'),
+      knownNoiseRuleIds: splitList('#trg-ps-known-noise'),
+      mispEnabled: Boolean($('#trg-ps-misp-enabled')?.checked),
+      mispUrl: ($('#trg-ps-misp-url')?.value || '').trim().replace(/\/+$/, ''),
+      mispAllowSelfSigned: Boolean($('#trg-ps-misp-insecure')?.checked),
+      mispCacheTtlSec: parseNumOr($('#trg-ps-misp-ttl')?.value, 3600),
+      embeddingDedupEnabled: Boolean($('#trg-ps-emb-enabled')?.checked),
+      embeddingModel: ($('#trg-ps-emb-model')?.value || 'bge-m3').trim() || 'bge-m3',
+      embeddingSimilarityThreshold: parseNumOr($('#trg-ps-emb-thresh')?.value, 0.90),
+    };
+    const apiKey = $('#trg-ps-misp-key')?.value || '';
+    if (apiKey) preScoring.mispApiKey = apiKey;
+    return { preScoring };
+  }
+
+  async function savePreScoringConfig() {
+    const payload = buildPreScoringConfigPayload();
+    const btn = $('#btn-save-ps-cfg');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await B.apiFetch('/api/triage/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      triageState.configLoadSeq++;
+      if (res?.config) {
+        fillTriageConfigForm(res.config);
+        syncConfigToSnapshot(res.config);
+      }
+      B.toast({ type: 'success', title: 'Pengaturan Pre-Scoring & MISP disimpan' });
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal menyimpan Pre-Scoring & MISP', body: err.message });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testMisp() {
+    const msgEl = $('#trg-misp-test-msg');
+    const payload = buildPreScoringConfigPayload();
+    showInlineStatus(msgEl, true, 'Menguji koneksi ke MISP…');
+    try {
+      const res = await B.apiFetch('/api/triage/test-misp', {
+        method: 'POST',
+        body: JSON.stringify({ preScoring: payload.preScoring }),
+      });
+      showInlineStatus(msgEl, true, `${res.message || 'Terhubung'} (${res.latencyMs} ms)`);
+    } catch (err) {
+      showInlineStatus(msgEl, false, err.message);
+    }
   }
 
   async function saveIpIntelConfig() {
@@ -2157,8 +2650,6 @@
 
     const trgCancelBtn = $('#btn-triage-cancel');
     if (trgCancelBtn) trgCancelBtn.hidden = !activeRun;
-    const progCancelBtn = $('#btn-trg-progress-cancel');
-    if (progCancelBtn) progCancelBtn.hidden = !activeRun;
 
     const workerToggleBtn = $('#btn-triage-worker-toggle');
     if (workerToggleBtn) {
@@ -2181,29 +2672,6 @@
     }
     if ($('#trg-ai-enabled')) $('#trg-ai-enabled').checked = aiEnabled;
 
-    const statusEl = $('#trg-worker-pill');
-    if (statusEl) {
-      if (running) {
-        statusEl.textContent =
-          (phase === 'analyzing' || phase === 'analyzing_ai')
-            ? 'AI Menganalisis…'
-            : phase === 'filtering'
-              ? 'Menyaring Exclude…'
-              : phase === 'grouping'
-                ? 'Mengelompokkan…'
-                : phase === 'queuing'
-                  ? 'Memasukkan Antrean…'
-                  : 'Menarik Wazuh…';
-        statusEl.className = 'sync-pill';
-      } else if (enabled) {
-        statusEl.textContent = 'Polling ON';
-        statusEl.className = 'sync-pill';
-      } else {
-        statusEl.textContent = 'Polling OFF';
-        statusEl.className = 'sync-pill idle';
-      }
-    }
-
     const aiPill = $('#trg-ai-pill');
     if (aiPill) {
       const ollamaCfg = triageState.config?.ollama || {};
@@ -2211,11 +2679,11 @@
       if (!aiEnabled) {
         aiPill.textContent = 'AI Nonaktif';
         aiPill.className = 'sync-pill idle';
-      } else if (ws.aiActive) {
+      } else if (running && ws.aiActive) {
         const suffix = ws.activeTenant
           ? ` (${ws.activeTenant})`
           : (ws.totalChunks > 0 ? ` (${ws.processedChunks || 0}/${ws.totalChunks})` : '');
-        aiPill.textContent = `AI Aktif${suffix}`;
+        aiPill.textContent = `AI Menganalisis${suffix}`;
         aiPill.className = 'sync-pill ai-active';
       } else if (ws.lastError && !running) {
         aiPill.textContent = 'AI / Poll Error';
@@ -2226,58 +2694,6 @@
       } else {
         aiPill.textContent = 'AI Belum Diatur';
         aiPill.className = 'sync-pill idle';
-      }
-    }
-
-    const phaseEl = $('#trg-tel-phase');
-    const fetchedEl = $('#trg-tel-fetched');
-    const excludedEl = $('#trg-tel-excluded');
-    const analyzedEl = $('#trg-tel-analyzed');
-    const modelEl = $('#trg-tel-model');
-
-    if (phaseEl) {
-      const fCnt = Number(running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
-      const eCnt = Number(running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
-      const aCnt = Number(running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
-      const dur = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '';
-      if (activeRun) {
-        const batchSuffix = ws.totalChunks > 0 ? ` (${ws.processedChunks || 0}/${ws.totalChunks})` : '';
-        phaseEl.textContent = `${ws.phaseMessage || 'Memproses…'}${batchSuffix}`;
-        phaseEl.title = phaseEl.textContent;
-      } else if (phase === 'cancelled') {
-        phaseEl.textContent = ws.phaseMessage || 'AI Triage dibatalkan oleh analis.';
-        phaseEl.title = phaseEl.textContent;
-      } else if (ws.lastError) {
-        phaseEl.textContent = `Error: ${ws.lastError}`;
-        phaseEl.title = ws.lastError;
-      } else if (ws.lastSuccessAt || ws.phaseMessage) {
-        const durTag = dur ? ` (${dur})` : '';
-        phaseEl.textContent = `Selesai${durTag} • ${fCnt} ditarik, ${eCnt} excluded, ${aCnt} AI`;
-        phaseEl.title = ws.phaseMessage || (ws.lastSuccessAt ? `Terakhir ${B.fmtWib(ws.lastSuccessAt)}${durTag}` : '');
-      } else {
-        phaseEl.textContent = enabled ? 'Menunggu jadwal…' : 'Siap';
-        phaseEl.title = phaseEl.textContent;
-      }
-    }
-
-    if (fetchedEl) {
-      fetchedEl.textContent = String(running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
-    }
-    if (excludedEl) {
-      excludedEl.textContent = String(running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
-    }
-    if (analyzedEl) {
-      analyzedEl.textContent = String(running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
-    }
-    if (modelEl) {
-      const fullModel = String(ws.aiModel || triageState.config?.ollama?.model || '').trim();
-      if (!fullModel) {
-        modelEl.textContent = '—';
-        modelEl.removeAttribute('title');
-      } else {
-        const tail = fullModel.includes('/') ? fullModel.split('/').pop() : fullModel;
-        modelEl.textContent = tail.length > 34 ? `${tail.slice(0, 31)}…` : tail;
-        modelEl.title = fullModel;
       }
     }
 
@@ -2319,6 +2735,21 @@
     const pausedAt = triageState.snapshot?.workerPausedAt || ws.workerPausedAt || ws.lastSuccessAt || triageState.snapshot?.watermarkTimestamp || null;
     const pausedText = pausedAt ? ` sejak ${B.fmtWib(pausedAt)}` : '';
     const isPollingOff = wazuhConfigured && !enabled;
+    renderSetupReadinessBar();
+
+    const psWrap = $('#trg-prescore-summary');
+    if (psWrap) {
+      const psEnabled = Boolean(triageState.config?.preScoring?.enabled);
+      const dCnt = Number(ws.preDirectCount || 0);
+      const aCnt = Number(ws.running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
+      const pCnt = Number(ws.preDroppedCount || 0);
+      const eCnt = Number(ws.embeddingDedupSaved || 0) || Number(triageState.statsData?.summary?.embeddingDedupSavedTotal || 0);
+      psWrap.hidden = !(psEnabled || dCnt > 0 || pCnt > 0 || eCnt > 0);
+      if ($('#trg-ps-stat-direct')) $('#trg-ps-stat-direct').textContent = String(dCnt);
+      if ($('#trg-ps-stat-ai')) $('#trg-ps-stat-ai').textContent = String(aCnt);
+      if ($('#trg-ps-stat-dropped')) $('#trg-ps-stat-dropped').textContent = String(pCnt);
+      if ($('#trg-ps-stat-dedup')) $('#trg-ps-stat-dedup').textContent = String(eCnt);
+    }
 
     const liveBlindspot = $('#live-blindspot-banner');
     if (liveBlindspot) {
@@ -2335,17 +2766,6 @@
       (triageState.snapshot?.groups || []).filter((g) => g.unanalyzed).length ??
       0,
     );
-    const topCatchBtn = $('#btn-top-catchup');
-    if (topCatchBtn) {
-      topCatchBtn.hidden = !isPollingOff;
-      topCatchBtn.disabled = running;
-    }
-    const topReBtn = $('#btn-top-reanalyze');
-    if (topReBtn) {
-      topReBtn.hidden = unanalyzedCount === 0;
-      topReBtn.disabled = running;
-      topReBtn.textContent = unanalyzedCount > 0 ? `Analisis AI (${unanalyzedCount})` : 'Analisis AI';
-    }
     renderDashboardTelemetry();
 
     const trgReasons = Array.isArray(triageState.snapshot?.unanalyzedReasons) ? triageState.snapshot.unanalyzedReasons : [];
@@ -3258,32 +3678,40 @@
       $('#ohl-model').title = fullModel || 'Belum diatur';
     }
     const aiEnabled = (snap?.aiEnabled ?? triageState.config?.aiEnabled) !== false;
+    const ollamaCfg = triageState.config?.ollama || {};
+    const aiConfigured = ws.ollamaConfigured ?? Boolean(String(ollamaCfg.baseUrl || '').trim() && String(ollamaCfg.model || '').trim());
     if ($('#ohl-status')) {
       $('#ohl-status').textContent = !aiEnabled
         ? 'AI OFF'
-        : ws.aiActive
+        : (ws.running && ws.aiActive)
           ? 'Analyzing…'
-          : ws.lastError
-            ? 'Error'
-            : (ws.ollamaConfigured ? 'Ready' : 'Unconfigured');
+          : ws.running
+            ? 'Running…'
+            : ws.lastError
+              ? 'Error'
+              : (aiConfigured ? 'Ready' : 'Unconfigured');
     }
     if ($('#ohl-latency')) {
       $('#ohl-latency').textContent = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '—';
     }
     const fetched = Number(ws.running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
     const excluded = Number(ws.running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
+    const preDirect = Number(ws.preDirectCount || 0);
     const analyzed = Number(ws.running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
-    const maxVal = Math.max(1, fetched, excluded, analyzed);
+    const preDropped = Number(ws.preDroppedCount || 0);
+    const maxVal = Math.max(1, fetched, excluded, preDirect, analyzed, preDropped);
     if ($('#ohl-bars')) {
       const rows = [
         { label: 'Fetched', val: fetched, cls: 'is-fetched' },
         { label: 'Excluded', val: excluded, cls: 'is-excluded' },
+        { label: 'Bypass LLM', val: preDirect, cls: 'is-direct' },
         { label: 'AI Analyzed', val: analyzed, cls: 'is-analyzed' },
+        { label: 'Pre-Skip', val: preDropped, cls: 'is-dropped' },
       ];
       $('#ohl-bars').innerHTML = rows.map((row) => `
         <div class="ollama-bar-row">
           <span class="ollama-bar-label">${row.label}</span>
-          <div class="ollama-bar-track"><div class="ollama-bar-fill ${row.cls}" style="width:${Math.round((row.val / maxVal) * 100)}%"></div></div>
+          <div class="ollama-bar-track"><div class="ollama-bar-fill ${row.cls}" style="transform:scaleX(${(row.val / maxVal).toFixed(3)})"></div></div>
           <span class="ollama-bar-val">${row.val}</span>
         </div>
       `).join('');
@@ -3292,68 +3720,14 @@
       const doneChunks = Number(ws.processedChunks || 0);
       const totalChunks = Number(ws.totalChunks || 0);
       const tenantSuffix = ws.activeTenant ? ` · ${ws.activeTenant}` : '';
-      $('#ohl-batch-meta').textContent = `Batch aktif: ${doneChunks}/${totalChunks}${tenantSuffix}`;
-    }
-
-    renderQuickBatch24hWidget();
-  }
-
-  function renderQuickBatch24hWidget() {
-    const job = triageState.batch24h?.snapshot?.job || {};
-    const phase = job.phase || 'idle';
-    const running = Boolean(job.running);
-    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
-
-    const pill = $('#qb24-status-pill');
-    if (pill) {
-      if (running) {
-        pill.textContent = `${pct}%`;
-        pill.className = 'sync-pill ai-active';
-      } else if (phase === 'done') {
-        pill.textContent = 'Selesai';
-        pill.className = 'sync-pill';
-      } else if (phase === 'error') {
-        pill.textContent = 'Gagal';
-        pill.className = 'sync-pill error';
-      } else if (phase === 'cancelled') {
-        pill.textContent = 'Batal';
-        pill.className = 'sync-pill offline';
+      if (ws.running) {
+        $('#ohl-batch-meta').textContent = `Batch aktif: ${doneChunks}/${totalChunks}${tenantSuffix}`;
       } else {
-        pill.textContent = 'Siap';
-        pill.className = 'sync-pill idle';
+        $('#ohl-batch-meta').textContent = totalChunks > 0
+          ? `Batch terakhir: ${doneChunks}/${totalChunks}`
+          : 'Siap · belum ada batch';
       }
     }
-
-    const track = $('#qb24-progress-track');
-    const fill = $('#qb24-progress-fill');
-    if (track) track.setAttribute('aria-valuenow', String(pct));
-    if (fill) {
-      fill.style.transform = `scaleX(${pct / 100})`;
-      fill.className = 'triage-progress-fill' + (
-        phase === 'done'
-          ? ' is-done'
-          : phase === 'error'
-            ? ' is-error'
-            : phase === 'cancelled'
-              ? ' is-cancelled'
-              : ''
-      );
-    }
-
-    if ($('#qb24-meta')) {
-      if (running || phase !== 'idle') {
-        $('#qb24-meta').textContent = `Ditarik: ${job.fetchedCount || 0} · Excluded: ${job.excludedCount || 0} · Batch ${job.processedChunks || 0}/${job.totalChunks || 0}`;
-      } else {
-        const cnt = (triageState.batch24h?.snapshot?.groups || []).length;
-        $('#qb24-meta').textContent = cnt > 0 ? `${cnt} grup tersimpan di tab 24 Jam` : 'Siap menarik histori terisolasi';
-      }
-    }
-
-    if ($('#btn-qb24-run')) $('#btn-qb24-run').disabled = running;
-    if ($('#btn-qb24-cancel')) $('#btn-qb24-cancel').hidden = !running;
-    document.querySelectorAll('.qb24-preset-btn[data-qb24-range]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.qb24Range === triageState.quickB24Range);
-    });
   }
 
   /* ---------------- Slide-Over Log Drawer ---------------- */
@@ -3450,6 +3824,18 @@
     renderTriageDrawer();
   }
 
+  function renderPreScoreChipHtml(g) {
+    if (g?.pre_score == null) return '';
+    const s = Number(g.pre_score);
+    const scoreTxt = s >= 0 ? `+${s}` : String(s);
+    const routeTxt = g.pre_score_route === 'direct_select' ? 'Bypass LLM' : 'Zona Abu-abu';
+    const sigs = Array.isArray(g.score_signals) && g.score_signals.length
+      ? g.score_signals.map((sig) => `${sig.label}: ${sig.weight >= 0 ? '+' : ''}${sig.weight} (${sig.detail})`).join(' · ')
+      : '';
+    const cls = g.pre_score_route === 'direct_select' ? 'verdict-tp' : 'mode-reporting';
+    return `<span class="chip ${cls}" title="${B.esc(sigs)}">Skor ${B.esc(scoreTxt)} · ${B.esc(routeTxt)}</span>`;
+  }
+
   function renderTriageDrawer() {
     const gid = triageState.drawerGroupId;
     if (!gid) return;
@@ -3470,6 +3856,7 @@
         `<span class="chip ${vMeta.cls}">${B.esc(vMeta.label)}</span>`,
         `<span class="chip ${sevCls}">${B.esc(grp.severity_label || 'Medium')} (Lv ${B.esc(grp.max_rule_level ?? '?')})</span>`,
         `<span class="chip mode-reporting">${B.esc(grp.tenant_mapped || 'unassigned')}</span>`,
+        renderPreScoreChipHtml(grp),
         grp.unanalyzed ? '<span class="chip verdict-unanalyzed">Unanalyzed</span>' : '',
       ].join('');
     }
@@ -3513,6 +3900,14 @@
         });
         tabsEl.appendChild(pill);
       });
+      if (alerts.length > 12) {
+        const morePill = document.createElement('button');
+        morePill.type = 'button';
+        morePill.className = 'drawer-alert-pill';
+        morePill.textContent = `+${alerts.length - 12} lagi · buka Inspector`;
+        morePill.addEventListener('click', () => $('#btn-drawer-inspect')?.click());
+        tabsEl.appendChild(morePill);
+      }
     }
 
     const curAlert = alerts[safeIdx];
@@ -3540,6 +3935,7 @@
 
   function renderGroupCardsInto(ctx) {
     const {
+      allGroups = [],
       visible,
       listEl,
       emptyEl,
@@ -3555,6 +3951,32 @@
       listEl.hidden = true;
       emptyEl.hidden = false;
       if (paginationEl) paginationEl.hidden = true;
+
+      const filteredOut = Array.isArray(allGroups) && allGroups.length > 0;
+      if (isBatch24h) {
+        if ($('#b24-empty-title')) {
+          $('#b24-empty-title').textContent = filteredOut ? 'Tidak ada grup yang cocok dengan filter' : 'Belum ada data di menu Tarik 24 Jam';
+        }
+        if ($('#b24-empty-desc')) {
+          $('#b24-empty-desc').textContent = filteredOut
+            ? 'Coba ubah tab verdict, tenant aktif, atau kata kunci pencarian.'
+            : 'Pilih rentang waktu lalu tekan Mulai Tarik. Hasil penarikan di sini terpisah dari antrean utama.';
+        }
+        if ($('#btn-b24-empty-run')) $('#btn-b24-empty-run').hidden = filteredOut;
+        if ($('#btn-b24-empty-reset-filter')) $('#btn-b24-empty-reset-filter').hidden = !filteredOut;
+      } else {
+        if ($('#triage-empty-title')) {
+          $('#triage-empty-title').textContent = filteredOut ? 'Tidak ada grup yang cocok dengan filter' : 'Belum ada grup alert di antrean triage';
+        }
+        if ($('#triage-empty-desc')) {
+          $('#triage-empty-desc').textContent = filteredOut
+            ? 'Coba ganti tab verdict, tenant aktif, atau kata kunci pencarian.'
+            : 'Tarik alert secara manual atau aktifkan Auto-Poll setelah Wazuh Indexer dan Ollama terhubung.';
+        }
+        if ($('#btn-empty-pull-now')) $('#btn-empty-pull-now').hidden = filteredOut;
+        if ($('#btn-empty-open-settings')) $('#btn-empty-open-settings').hidden = filteredOut;
+        if ($('#btn-empty-reset-filter')) $('#btn-empty-reset-filter').hidden = !filteredOut;
+      }
       return;
     }
 
@@ -3616,6 +4038,7 @@
             <span class="chip ${sevCls}">${B.esc(g.severity_label || 'Medium')} (Lv ${B.esc(g.max_rule_level ?? '?')})</span>
             <span class="chip mode-reporting">${B.esc(g.tenant_mapped || 'unassigned')}</span>
             <span class="chip">${B.esc(g.alert_count || g.alerts?.length || 0)} alert</span>
+            ${renderPreScoreChipHtml(g)}
             ${renderIpIntelCardBadges(g.ip_intel)}
           </div>
           <div class="triage-card-time">
@@ -3723,12 +4146,78 @@
     }
   }
 
+  function renderSetupReadinessBar() {
+    const bar = $('#trg-readiness-bar');
+    if (!bar) return;
+    const cfg = triageState.config || {};
+    const ws = triageState.snapshot?.workerStatus || triageState.overview?.workerStatus || {};
+    const wazuhOk = Boolean(ws.wazuhConfigured ?? String(cfg.wazuh?.url || '').trim());
+    const ollamaOk = Boolean(ws.ollamaConfigured ?? (String(cfg.ollama?.baseUrl || '').trim() && String(cfg.ollama?.model || '').trim()));
+    const dipteraOk = Boolean(String(cfg.diptera?.baseUrl || '').trim());
+
+    const syncPill = (sel, label, ok, optional = false) => {
+      const el = $(sel);
+      if (!el) return;
+      el.classList.toggle('is-ok', ok);
+      el.classList.toggle('is-missing', !ok && !optional);
+      el.textContent = ok ? `${label}: Siap` : (optional ? `${label}: Opsional` : `${label}: Belum diatur`);
+    };
+    syncPill('#rd-wazuh', 'Wazuh Indexer', wazuhOk);
+    syncPill('#rd-ollama', 'Ollama AI', ollamaOk);
+    syncPill('#rd-diptera', 'Diptera', dipteraOk, true);
+    bar.hidden = wazuhOk && ollamaOk;
+  }
+
+  function hydrateFiltersFromUrl() {
+    const params = new URLSearchParams(window.location.search || '');
+    const cleanPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+    const isB24 = cleanPath === '/batch-24h';
+    const bucket = isB24 ? triageState.batch24h : triageState;
+    const verdict = (params.get('verdict') || '').toUpperCase();
+    if (['TRUE_POSITIVE', 'NEEDS_REVIEW', 'FALSE_POSITIVE', 'ALL'].includes(verdict)) {
+      bucket.verdictFilter = verdict;
+    }
+    const tenant = params.get('tenant');
+    if (tenant !== null) {
+      bucket.tenantFilter = tenant;
+      triageState.tenantFilter = tenant;
+    }
+    const q = params.get('q');
+    if (q !== null) {
+      bucket.search = q;
+      if (isB24 && $('#b24-search')) $('#b24-search').value = q;
+      if (!isB24 && $('#trg-search')) $('#trg-search').value = q;
+      if ($('#global-search')) $('#global-search').value = q;
+    }
+    const pg = Number(params.get('page') || 1);
+    if (Number.isFinite(pg) && pg >= 1) bucket.page = Math.floor(pg);
+  }
+
+  function syncFiltersToUrl(bucket, expectedPath) {
+    if (!window.history || typeof window.history.replaceState !== 'function') return;
+    const cleanPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+    if (cleanPath !== expectedPath && !(expectedPath === '/triage' && (cleanPath === '/' || cleanPath === '/index.html'))) return;
+    const params = new URLSearchParams();
+    if (bucket.verdictFilter && bucket.verdictFilter !== 'TRUE_POSITIVE') params.set('verdict', bucket.verdictFilter);
+    if (bucket.tenantFilter) params.set('tenant', bucket.tenantFilter);
+    if (bucket.search && bucket.search.trim()) params.set('q', bucket.search.trim());
+    if (bucket.page > 1) params.set('page', String(bucket.page));
+    const qs = params.toString();
+    const nextUrl = expectedPath + (qs ? `?${qs}` : '');
+    if ((window.location.pathname + window.location.search) !== nextUrl) {
+      window.history.replaceState({ view: expectedPath === '/batch-24h' ? 'triage-24h' : 'triage' }, '', nextUrl);
+    }
+  }
+
   function renderTriageView(mergeOnly = false) {
+    if ($('#triage-skeleton')) $('#triage-skeleton').hidden = true;
     const snap = triageState.snapshot;
     updateSidebarBadges(snap);
     renderSidebarTenants();
     updateWorkerButtonsUi();
     syncDrawerIfOpen();
+    renderPreScoringResultsPage();
+    if (!mergeOnly) syncFiltersToUrl(triageState, '/triage');
 
     const wmEl = $('#trg-watermark-info');
     if (wmEl) {
@@ -3745,7 +4234,6 @@
     });
 
     const allGroups = snap?.groups || [];
-    populateTriageTenantSelect($('#trg-filter-tenant'), snap?.tenants || []);
     reconcileSelectionMaps(allGroups, triageState.selectedGroupIds, triageState.selectedSubAlertsByGroup);
     updateMergeBarFor(allGroups, triageState.selectedGroupIds, $('#trg-merge-bar'), $('#btn-triage-merge'), $('#trg-merge-msg'));
     if (mergeOnly === true) return;
@@ -3847,21 +4335,26 @@
       );
     }
     if (metaEl) {
-      const tenantText = job?.currentTenant ? ` · Tenant aktif: ${job.currentTenant}` : '';
-      metaEl.textContent = `Ditarik: ${job?.fetchedCount || 0} · Excluded: ${job?.excludedCount || 0} · Kandidat: ${job?.totalCandidates || 0} · Batch AI: ${job?.processedChunks || 0}/${job?.totalChunks || 0}${tenantText}`;
+      if ($('#b24-meta-fetched')) $('#b24-meta-fetched').textContent = String(job?.fetchedCount || 0);
+      if ($('#b24-meta-excluded')) $('#b24-meta-excluded').textContent = String(job?.excludedCount || 0);
+      if ($('#b24-meta-chunks')) {
+        const tenantSuffix = job?.currentTenant ? ` (${job.currentTenant})` : '';
+        $('#b24-meta-chunks').textContent = `${job?.processedChunks || 0}/${job?.totalChunks || 0}${tenantSuffix}`;
+      }
     }
   }
 
   function renderBatch24hView(mergeOnly = false) {
+    if ($('#b24-skeleton')) $('#b24-skeleton').hidden = true;
     const bucket = triageState.batch24h;
     const snap = bucket.snapshot;
+    if (!mergeOnly) syncFiltersToUrl(bucket, '/batch-24h');
     if (snap && typeof snap.aiEnabled === 'boolean' && triageState.config) {
       triageState.config.aiEnabled = snap.aiEnabled;
     }
     updateWorkerButtonsUi();
     updateVerdictCounts('b24', snap, '#tab-triage-24h-count');
     renderBatch24hProgress(snap?.job);
-    renderQuickBatch24hWidget();
     ensureBatch24hProgressTimer();
     syncDrawerIfOpen();
 
@@ -3872,7 +4365,6 @@
     });
 
     const allGroups = snap?.groups || [];
-    populateTriageTenantSelect($('#b24-filter-tenant'), snap?.tenants || []);
     reconcileSelectionMaps(allGroups, bucket.selectedGroupIds, bucket.selectedSubAlertsByGroup);
     updateMergeBarFor(allGroups, bucket.selectedGroupIds, $('#b24-merge-bar'), $('#btn-b24-merge'), $('#b24-merge-msg'));
     if (mergeOnly === true) return;
@@ -3936,7 +4428,6 @@
     if ($('#tab-triage-evaluations-count')) $('#tab-triage-evaluations-count').textContent = String(ov.evaluationsCount ?? 0);
     renderSidebarTenants();
     updateWorkerButtonsUi();
-    renderQuickBatch24hWidget();
   }
 
   async function fetchOverview(silent = false) {
@@ -3949,6 +4440,11 @@
   }
 
   async function fetchBatch24h(silent = false) {
+    const skel = $('#b24-skeleton');
+    if (skel && !silent && !(triageState.batch24h.snapshot?.groups?.length)) {
+      skel.hidden = false;
+      if ($('#b24-empty')) $('#b24-empty').hidden = true;
+    }
     try {
       const snap = await B.apiFetch('/api/triage/batch24h?compact=1');
       mergeCachedAlerts(snap?.groups, true);
@@ -3956,10 +4452,17 @@
       renderBatch24hView();
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat data Tarik 24 Jam', body: err.message });
+    } finally {
+      if (skel) skel.hidden = true;
     }
   }
 
   async function fetchTriageQueue(silent = false) {
+    const skel = $('#triage-skeleton');
+    if (skel && !silent && !(triageState.snapshot?.groups?.length)) {
+      skel.hidden = false;
+      if ($('#triage-empty')) $('#triage-empty').hidden = true;
+    }
     try {
       const snap = await B.apiFetch('/api/triage/queue?compact=1');
       mergeCachedAlerts(snap?.groups, false);
@@ -3967,6 +4470,8 @@
       renderTriageView();
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat antrean triage', body: err.message });
+    } finally {
+      if (skel) skel.hidden = true;
     }
   }
 
@@ -4421,8 +4926,27 @@
     $('#tab-live-feed')?.addEventListener('click', () => B.switchView('live-feed'));
     $('#tab-triage-history')?.addEventListener('click', () => B.switchView('triage-history'));
     $('#tab-triage-exclusions')?.addEventListener('click', () => B.switchView('triage-exclusions'));
+    $('#tab-triage-prescoring')?.addEventListener('click', () => B.switchView('triage-prescoring'));
     $('#tab-triage-stats')?.addEventListener('click', () => B.switchView('triage-stats'));
     $('#btn-stats-refresh')?.addEventListener('click', () => fetchTriageStats(false));
+    document.querySelectorAll('.ps-res-tab-btn[data-ps-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        triageState.preScoreTab = btn.dataset.psTab || 'dropped';
+        renderPreScoringResultsPage();
+      });
+    });
+    $('#ps-res-search')?.addEventListener('input', (e) => {
+      triageState.preScoreSearch = e.target.value || '';
+      renderPreScoringResultsPage();
+    });
+    $('#btn-ps-res-open-settings')?.addEventListener('click', () => {
+      B.switchView('settings');
+      switchSettingsSubTab('prescoring');
+    });
+    $('#btn-ps-res-refresh')?.addEventListener('click', async () => {
+      await Promise.all([fetchTriageQueue(false), fetchTriageStats(false)]);
+      renderPreScoringResultsPage();
+    });
     $('#tab-triage-evaluations')?.addEventListener('click', () => B.switchView('triage-evaluations'));
     $('#btn-eval-refresh')?.addEventListener('click', () => fetchEvaluations(false));
     $('#eval-filter-model')?.addEventListener('change', () => fetchEvaluations(false));
@@ -4465,10 +4989,6 @@
       }
     });
 
-    // Topbar Priority Actions & KPI Strip
-    $('#btn-top-catchup')?.addEventListener('click', () => $('#btn-trg-resume-catchup')?.click());
-    $('#btn-top-reanalyze')?.addEventListener('click', () => $('#btn-trg-reanalyze-ai')?.click());
-
     // Progressive Disclosure Queue Dropdowns (⋮ Opsi Antrean & ⋮ Opsi 24 Jam)
     const wireQueueMenu = (btnSel, menuSel, wrapSel) => {
       const btn = $(btnSel);
@@ -4490,6 +5010,49 @@
     };
     wireQueueMenu('#btn-triage-queue-menu', '#triage-queue-menu', '#trg-queue-menu-wrap');
     wireQueueMenu('#btn-b24-queue-menu', '#b24-queue-menu', '#b24-queue-menu-wrap');
+    $('#triage-queue-menu')?.addEventListener('click', (e) => {
+      if (e.target.closest('.queue-menu-field')) e.stopPropagation();
+    });
+    $('#btn-trg-open-setup')?.addEventListener('click', () => B.switchView('settings'));
+    $('#btn-trg-goto-direct')?.addEventListener('click', () => {
+      triageState.preScoreTab = 'direct';
+      B.switchView('triage-prescoring');
+    });
+    $('#btn-trg-goto-dropped')?.addEventListener('click', () => {
+      triageState.preScoreTab = 'dropped';
+      B.switchView('triage-prescoring');
+    });
+    $('#btn-trg-goto-dedup')?.addEventListener('click', () => {
+      triageState.preScoreTab = 'dedup';
+      B.switchView('triage-prescoring');
+    });
+    $('#btn-empty-open-settings')?.addEventListener('click', () => B.switchView('settings'));
+    $('#btn-empty-pull-now')?.addEventListener('click', () => {
+      if ($('#trg-poll-range')) $('#trg-poll-range').value = '1h';
+      $('#btn-triage-poll-now')?.click();
+    });
+    $('#btn-empty-reset-filter')?.addEventListener('click', () => {
+      triageState.verdictFilter = 'ALL';
+      triageState.tenantFilter = '';
+      triageState.search = '';
+      triageState.page = 1;
+      if ($('#trg-search')) $('#trg-search').value = '';
+      if ($('#global-search')) $('#global-search').value = '';
+      if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = '';
+      renderTriageView();
+    });
+    $('#btn-b24-empty-run')?.addEventListener('click', () => $('#btn-b24-run')?.click());
+    $('#btn-b24-empty-reset-filter')?.addEventListener('click', () => {
+      triageState.batch24h.verdictFilter = 'ALL';
+      triageState.batch24h.tenantFilter = '';
+      triageState.tenantFilter = '';
+      triageState.batch24h.search = '';
+      triageState.batch24h.page = 1;
+      if ($('#b24-search')) $('#b24-search').value = '';
+      if ($('#global-search')) $('#global-search').value = '';
+      if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = '';
+      renderBatch24hView();
+    });
     document.querySelectorAll('#trg-kpi-strip [data-kpi-verdict]').forEach((btn) => {
       btn.addEventListener('click', () => {
         triageState.verdictFilter = btn.dataset.kpiVerdict || 'TRUE_POSITIVE';
@@ -4497,34 +5060,6 @@
       });
     });
     $('#btn-kpi-excluded')?.addEventListener('click', () => B.switchView('triage-exclusions'));
-
-    // Quick 24h Batch Pull Widget
-    document.querySelectorAll('.qb24-preset-btn[data-qb24-range]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        triageState.quickB24Range = btn.dataset.qb24Range || '24h';
-        renderQuickBatch24hWidget();
-      });
-    });
-    $('#btn-qb24-run')?.addEventListener('click', async () => {
-      try {
-        const res = await B.apiFetch('/api/triage/batch24h/run', {
-          method: 'POST',
-          body: JSON.stringify({
-            range: triageState.quickB24Range || '24h',
-            size: parseNonNegInt($('#b24-size')?.value, triageState.config?.wazuh?.defaultFetchSize ?? 0),
-            tenantFilter: triageState.tenantFilter || '',
-          }),
-        });
-        if (res.snapshot) {
-          triageState.batch24h.snapshot = res.snapshot;
-          renderBatch24hView();
-        }
-      } catch (err) {
-        B.toast({ type: 'error', title: 'Gagal memulai Batch Pull', body: err.message });
-      }
-    });
-    $('#btn-qb24-cancel')?.addEventListener('click', () => $('#btn-b24-cancel')?.click());
-    $('#btn-qb24-open')?.addEventListener('click', () => B.switchView('triage-24h'));
 
     // Exclusion View Toggle (Node Canvas vs Table)
     $('#btn-ex-view-canvas')?.addEventListener('click', () => {
@@ -4636,13 +5171,14 @@
     $('#set-mode-ollama')?.addEventListener('click', () => switchSettingsSubTab('ollama'));
     $('#set-mode-diptera')?.addEventListener('click', () => switchSettingsSubTab('diptera'));
     $('#set-mode-ipintel')?.addEventListener('click', () => switchSettingsSubTab('ipintel'));
+    $('#set-mode-prescoring')?.addEventListener('click', () => switchSettingsSubTab('prescoring'));
+    $('#btn-test-misp')?.addEventListener('click', testMisp);
+    $('#btn-save-ps-cfg')?.addEventListener('click', savePreScoringConfig);
     $('#btn-save-diptera-cfg')?.addEventListener('click', saveDipteraConfig);
-    $('#btn-close-diptera-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#trg-ipintel-mode')?.addEventListener('change', (e) => syncIpIntelModeUi(e.target.value));
     $('#btn-test-ipintel')?.addEventListener('click', testIpIntel);
     $('#btn-enrich-ipintel')?.addEventListener('click', (e) => enrichIpIntelQueue(e.currentTarget));
     $('#btn-save-ipintel-cfg')?.addEventListener('click', saveIpIntelConfig);
-    $('#btn-close-ipintel-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#trg-sev-preset')?.addEventListener('change', (e) => {
       const val = e.target.value;
       if (val === 'medium_critical') {
@@ -4661,10 +5197,8 @@
       handleResolveTenants(e.currentTarget, $('#trg-resolve-tenants-msg'));
     });
     $('#btn-save-wazuh-cfg')?.addEventListener('click', saveWazuhConfig);
-    $('#btn-close-wazuh-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#btn-test-ollama')?.addEventListener('click', testOllama);
     $('#btn-save-ollama-cfg')?.addEventListener('click', saveOllamaConfig);
-    $('#btn-close-ollama-cfg')?.addEventListener('click', () => B.switchView('triage'));
     $('#btn-reset-ollama-params')?.addEventListener('click', () => {
       if ($('#trg-ollama-num-ctx')) $('#trg-ollama-num-ctx').value = String(DEFAULT_OLLAMA_PARAMS.numCtx);
       if ($('#trg-ollama-num-predict')) $('#trg-ollama-num-predict').value = String(DEFAULT_OLLAMA_PARAMS.numPredict);
@@ -4708,12 +5242,9 @@
 
     const cancelActiveTriagePoll = async () => {
       const topBtn = $('#btn-triage-cancel');
-      const progBtn = $('#btn-trg-progress-cancel');
-      for (const b of [topBtn, progBtn]) {
-        if (b) {
-          b.disabled = true;
-          b.textContent = 'Membatalkan…';
-        }
+      if (topBtn) {
+        topBtn.disabled = true;
+        topBtn.textContent = 'Membatalkan…';
       }
       try {
         const res = await B.apiFetch('/api/triage/worker', {
@@ -4735,17 +5266,14 @@
       } catch (err) {
         B.toast({ type: 'error', title: 'Gagal membatalkan AI Triage', body: err.message });
       } finally {
-        for (const b of [topBtn, progBtn]) {
-          if (b) {
-            b.disabled = false;
-            b.textContent = 'Batalkan';
-          }
+        if (topBtn) {
+          topBtn.disabled = false;
+          topBtn.textContent = 'Batalkan';
         }
         updateWorkerButtonsUi();
       }
     };
     $('#btn-triage-cancel')?.addEventListener('click', cancelActiveTriagePoll);
-    $('#btn-trg-progress-cancel')?.addEventListener('click', cancelActiveTriagePoll);
 
     $('#btn-triage-poll-now')?.addEventListener('click', async () => {
       const btn = $('#btn-triage-poll-now');
@@ -5029,11 +5557,9 @@
       const slug = e.target.value || '';
       triageState.tenantFilter = slug;
       triageState.page = 1;
-      if ($('#trg-filter-tenant')) $('#trg-filter-tenant').value = slug;
+      triageState.batch24h.tenantFilter = slug;
+      triageState.batch24h.page = 1;
       if (!$('#view-triage-24h')?.hidden) {
-        triageState.batch24h.tenantFilter = slug;
-        triageState.batch24h.page = 1;
-        if ($('#b24-filter-tenant')) $('#b24-filter-tenant').value = slug;
         renderBatch24hView();
       } else if (!$('#view-live-feed')?.hidden) {
         if ($('#live-filter-tenant')) $('#live-filter-tenant').value = slug;
@@ -5045,6 +5571,8 @@
         triageState.exFilterTenant = slug || 'all';
         if ($('#ex-filter-tenant')) $('#ex-filter-tenant').value = slug || 'all';
         renderExclusionsPage();
+      } else if (!$('#view-triage-prescoring')?.hidden) {
+        renderPreScoringResultsPage();
       } else if ($('#view-triage')?.hidden) {
         B.switchView('triage');
       } else {
@@ -5052,12 +5580,6 @@
       }
     });
 
-    $('#trg-filter-tenant')?.addEventListener('change', (e) => {
-      triageState.tenantFilter = e.target.value;
-      triageState.page = 1;
-      if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = e.target.value;
-      renderTriageView();
-    });
     $('#trg-search')?.addEventListener('input', (e) => {
       triageState.search = e.target.value;
       triageState.page = 1;
@@ -5172,11 +5694,6 @@
         triageState.batch24h.page = 1;
         renderBatch24hView();
       });
-    });
-    $('#b24-filter-tenant')?.addEventListener('change', (e) => {
-      triageState.batch24h.tenantFilter = e.target.value;
-      triageState.batch24h.page = 1;
-      renderBatch24hView();
     });
     $('#b24-search')?.addEventListener('input', (e) => {
       triageState.batch24h.search = e.target.value;
@@ -5560,6 +6077,12 @@
     } else if (view === 'triage-exclusions') {
       if (!triageState.config) loadTriageConfig();
       fetchExclusionRules(false);
+    } else if (view === 'triage-prescoring') {
+      if (!triageState.config) loadTriageConfig();
+      renderPreScoringResultsPage();
+      Promise.all([fetchTriageQueue(true), fetchTriageStats(true)]).then(() => {
+        renderPreScoringResultsPage();
+      });
     } else if (view === 'triage-stats') {
       fetchTriageStats(false);
     } else if (view === 'triage-evaluations') {
@@ -5578,7 +6101,9 @@
 
   B.onAuthReady(() => {
     triageState.authInitialized = true;
+    hydrateFiltersFromUrl();
     fetchOverview(true);
+    loadTriageConfig();
     loadViewData(B.getView ? B.getView() : 'triage');
   });
 

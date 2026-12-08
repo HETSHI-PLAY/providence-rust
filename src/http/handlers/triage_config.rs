@@ -83,3 +83,11 @@ pub async fn enrich_ip_intel(engine: Inject<Arc<TriageEngine>>) -> Response {
         Err(err) => app_error_response(err),
     }
 }
+
+pub async fn test_misp(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body = parse_json_value(&request).ok();
+    match engine.test_misp(body).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}

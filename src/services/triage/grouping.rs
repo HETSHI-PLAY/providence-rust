@@ -228,6 +228,9 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
             alerts: Vec::new(),
             samples: Vec::new(),
             ip_intel: Vec::new(),
+            pre_score: None,
+            pre_score_route: None,
+            score_signals: Vec::new(),
             agent_keys: HashSet::new(),
             ip_keys: HashSet::new(),
             sample_keys: HashSet::new(),
@@ -1021,6 +1024,10 @@ pub fn split_group_alerts_in_list(
             .filter(|intel| moved.iter().any(|al| extract_src_ip(&al.raw_wazuh_alert) == intel.ip))
             .cloned()
             .collect(),
+        pre_score: source_group.pre_score,
+        pre_score_route: source_group.pre_score_route.clone(),
+        score_signals: source_group.score_signals.clone(),
+        rules_version: source_group.rules_version.clone(),
         alerts: moved,
     };
     recompute_group_metadata(&mut new_group);

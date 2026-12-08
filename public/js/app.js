@@ -78,6 +78,7 @@
     'live-feed': '/live',
     'triage-history': '/history',
     'triage-exclusions': '/exclusions',
+    'triage-prescoring': '/prescoring',
     'triage-stats': '/stats',
     'triage-evaluations': '/evaluations',
     settings: '/settings',
@@ -117,6 +118,7 @@
     'live-feed': { sel: '#live-search', placeholder: 'Cari Rule ID, path, IP, full_log…' },
     'triage-history': { sel: '#trghist-search', placeholder: 'Cari Alert ID, Case ID, Tenant…' },
     'triage-exclusions': { sel: '#ex-search', placeholder: 'Cari pola exclude, tenant, keterangan…' },
+    'triage-prescoring': { sel: '#ps-res-search', placeholder: 'Cari rule, tenant, IP, agent, sinyal…' },
     'triage-evaluations': { sel: '#eval-search', placeholder: 'Cari penilaian, model, insiden, catatan…' },
     'triage-inspector': { sel: '#insp-search', placeholder: 'Filter alert di grup ini…' },
   };
@@ -571,6 +573,7 @@
     else if (state.view === 'live-feed') heading.textContent = 'Live Feed Wazuh';
     else if (state.view === 'triage-history') heading.textContent = 'Audit Case Triage';
     else if (state.view === 'triage-exclusions') heading.textContent = 'Daftar Exclusion Rules';
+    else if (state.view === 'triage-prescoring') heading.textContent = 'Hasil Pre-Scoring (Bypass & Pre-Skip)';
     else if (state.view === 'triage-stats') heading.textContent = 'Statistik AI Triage';
     else if (state.view === 'triage-evaluations') heading.textContent = 'Penilaian Akurasi AI';
     else if (state.view === 'triage-inspector') heading.textContent = 'Inspector Alert (Wazuh View)';
@@ -578,15 +581,16 @@
   }
 
   function switchView(view, opts = {}) {
-    const allowed = ['triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
+    const allowed = ['triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-prescoring', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
     state.view = allowed.includes(view) ? view : 'triage';
 
     const targetPath = VIEW_PATH_MAP[state.view];
     if (!opts.skipHistory && targetPath && window.history && typeof window.history.pushState === 'function') {
       const currentClean = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
       if (opts.replaceHistory) {
-        if (currentClean !== targetPath) {
-          window.history.replaceState({ view: state.view }, '', targetPath);
+        const nextUrl = targetPath + (window.location.search || '');
+        if ((currentClean + (window.location.search || '')) !== nextUrl) {
+          window.history.replaceState({ view: state.view }, '', nextUrl);
         }
       } else if (currentClean !== targetPath) {
         window.history.pushState({ view: state.view }, '', targetPath);
@@ -598,6 +602,7 @@
     const isLive = state.view === 'live-feed';
     const isTrgHist = state.view === 'triage-history';
     const isTrgEx = state.view === 'triage-exclusions';
+    const isTrgPs = state.view === 'triage-prescoring';
     const isTrgStats = state.view === 'triage-stats';
     const isTrgEval = state.view === 'triage-evaluations';
     const isTrgInsp = state.view === 'triage-inspector';
@@ -608,6 +613,7 @@
     if ($('#view-live-feed')) $('#view-live-feed').hidden = !isLive;
     if ($('#view-triage-history')) $('#view-triage-history').hidden = !isTrgHist;
     if ($('#view-triage-exclusions')) $('#view-triage-exclusions').hidden = !isTrgEx;
+    if ($('#view-triage-prescoring')) $('#view-triage-prescoring').hidden = !isTrgPs;
     if ($('#view-triage-stats')) $('#view-triage-stats').hidden = !isTrgStats;
     if ($('#view-triage-evaluations')) $('#view-triage-evaluations').hidden = !isTrgEval;
     if ($('#view-triage-inspector')) $('#view-triage-inspector').hidden = !isTrgInsp;
@@ -618,6 +624,7 @@
     syncSidebarItemState($('#tab-live-feed'), isLive);
     syncSidebarItemState($('#tab-triage-history'), isTrgHist);
     syncSidebarItemState($('#tab-triage-exclusions'), isTrgEx);
+    syncSidebarItemState($('#tab-triage-prescoring'), isTrgPs);
     syncSidebarItemState($('#tab-triage-stats'), isTrgStats);
     syncSidebarItemState($('#tab-triage-evaluations'), isTrgEval);
     syncSidebarItemState($('#tab-settings'), isSettings);

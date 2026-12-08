@@ -1,15 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 
 use crate::services::exclusions::{extract_alert_timestamp, json_str};
 use crate::services::ip_intel_client::IpIntelClient;
+use crate::services::misp_client::{MispClient, extract_iocs_from_alert};
 use crate::services::ollama_client::{MicroBatchOptions, OllamaClient, severity_label};
 use crate::services::triage::grouping::{make_group_id, recompute_group_metadata};
 use crate::services::triage::models::{
-    AiTriageItem, AlertWrapper, CandidateBucket, IpIntelSummary, PollWindow, ServerConfig,
-    TriageBuckets, TriageGroup, VALID_VERDICTS, format_ms_iso, parse_iso_ms,
+    AiTriageItem, AlertWrapper, CandidateBucket, EmbeddingDedupEntry, IpIntelSummary,
+    MAX_PRE_DROPPED_SAMPLE_ALERTS, PollWindow, PreDroppedEntry, ServerConfig, TriageBuckets,
+    TriageGroup, VALID_VERDICTS, format_ms_iso, now_iso, parse_iso_ms,
+};
+use crate::services::triage::scoring::{
+    PreScoreRoute, build_direct_select_group, build_embedding_text, current_utc_day_key,
+    dedup_candidates_by_embedding, score_candidate,
 };
 
 pub fn poll_range_ms(range: &str) -> Option<i64> {
@@ -70,6 +76,7 @@ pub fn build_group_from_candidate(
     ai_enabled: bool,
     err_reason: Option<&str>,
     ai_model: Option<&str>,
+    rules_version: Option<&str>,
 ) -> TriageGroup {
     let path_part = if cand.normalized_path.is_empty() {
         "none"
@@ -155,6 +162,13 @@ pub fn build_group_from_candidate(
         first_seen: None,
         last_seen: None,
         ip_intel: cand.ip_intel.clone(),
+        pre_score: cand.pre_score,
+        pre_score_route: cand.pre_score_route.clone(),
+        score_signals: cand.score_signals.clone(),
+        rules_version: cand
+            .pre_score
+            .and(rules_version)
+            .map(ToOwned::to_owned),
         alerts: cand.alerts.clone(),
     };
     recompute_group_metadata(&mut group);
@@ -205,15 +219,23 @@ pub struct AiBatchRunOutput {
     pub chunk_errors: HashMap<String, String>,
     pub total_chunks: usize,
     pub cancelled: bool,
+    pub pre_direct_count: usize,
+    pub pre_dropped_count: usize,
+    pub embedding_dedup_saved: usize,
+    pub dropped_alert_ids: Vec<String>,
+    pub pre_dropped_entries: Vec<PreDroppedEntry>,
+    pub embedding_dedup_entries: Vec<EmbeddingDedupEntry>,
 }
 
 pub struct TenantAiRunInput<'a> {
     pub ollama: &'a OllamaClient,
     pub ip_intel_client: &'a IpIntelClient,
+    pub misp_client: &'a MispClient,
     pub config_lock: &'a RwLock<ServerConfig>,
     pub force_ai: bool,
     pub by_tenant_buckets: &'a TriageBuckets,
     pub existing_groups: &'a [TriageGroup],
+    pub daily_baseline: Option<&'a BTreeMap<String, BTreeMap<String, usize>>>,
     pub cancel: Option<CancelSignal>,
 }
 
@@ -228,10 +250,12 @@ where
     let TenantAiRunInput {
         ollama,
         ip_intel_client,
+        misp_client,
         config_lock,
         force_ai,
         by_tenant_buckets,
         existing_groups,
+        daily_baseline,
         cancel,
     } = input;
     let mut cancel_opt = cancel;
@@ -243,15 +267,23 @@ where
             chunk_errors: HashMap::new(),
             total_chunks: 0,
             cancelled: true,
+            pre_direct_count: 0,
+            pre_dropped_count: 0,
+            embedding_dedup_saved: 0,
+            dropped_alert_ids: Vec::new(),
+            pre_dropped_entries: Vec::new(),
+            embedding_dedup_entries: Vec::new(),
         };
     }
 
-    let (init_ai_enabled, init_batch_size, init_ip_intel_cfg) = {
+    let (init_ai_enabled, init_batch_size, init_ip_intel_cfg, init_pre_cfg, init_ollama_cfg) = {
         let cfg = config_lock.read().await;
         (
             force_ai || cfg.ai_enabled,
             cfg.ollama.micro_batch_size.clamp(1, 30),
             cfg.ip_intel.clone(),
+            cfg.pre_scoring.clone(),
+            cfg.ollama.clone(),
         )
     };
 
@@ -269,10 +301,55 @@ where
                 chunk_errors: HashMap::new(),
                 total_chunks: 0,
                 cancelled: true,
+                pre_direct_count: 0,
+                pre_dropped_count: 0,
+                embedding_dedup_saved: 0,
+                dropped_alert_ids: Vec::new(),
+                pre_dropped_entries: Vec::new(),
+                embedding_dedup_entries: Vec::new(),
             };
         }
         res = ip_intel_client.lookup_ips(&init_ip_intel_cfg, &all_ips) => res,
     };
+
+    let misp_hits = if init_pre_cfg.enabled && init_pre_cfg.misp_enabled {
+        let all_iocs: Vec<String> = by_tenant_buckets
+            .values()
+            .flat_map(|m| m.values())
+            .flat_map(|c| c.alerts.iter())
+            .flat_map(|al| extract_iocs_from_alert(&al.raw_wazuh_alert))
+            .collect();
+        tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel_opt) => {
+                return AiBatchRunOutput {
+                    groups: Vec::new(),
+                    analyzed_count: 0,
+                    chunk_errors: HashMap::new(),
+                    total_chunks: 0,
+                    cancelled: true,
+                    pre_direct_count: 0,
+                    pre_dropped_count: 0,
+                    embedding_dedup_saved: 0,
+                    dropped_alert_ids: Vec::new(),
+                    pre_dropped_entries: Vec::new(),
+                    embedding_dedup_entries: Vec::new(),
+                };
+            }
+            res = misp_client.lookup_iocs(&init_pre_cfg, &all_iocs) => res,
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let today_key = current_utc_day_key();
+    let mut pre_direct_count = 0usize;
+    let mut pre_dropped_count = 0usize;
+    let mut embedding_dedup_saved = 0usize;
+    let mut dropped_alert_ids = Vec::new();
+    let mut pre_dropped_entries = Vec::new();
+    let mut embedding_dedup_entries = Vec::new();
+    let mut out_groups = Vec::new();
 
     // Prepare sorted tenant list and per-tenant sorted candidate slices so chunks are deterministic.
     let mut tenant_work: Vec<(String, Vec<CandidateBucket>)> = Vec::new();
@@ -281,7 +358,7 @@ where
         if bucket_map.is_empty() {
             continue;
         }
-        let mut cands: Vec<CandidateBucket> = bucket_map
+        let enriched: Vec<CandidateBucket> = bucket_map
             .values()
             .cloned()
             .map(|mut c| {
@@ -301,6 +378,123 @@ where
                 c
             })
             .collect();
+
+        let mut cands = if init_pre_cfg.enabled {
+            let mut grey = Vec::new();
+            for mut cand in enriched {
+                let dec = score_candidate(&cand, &init_pre_cfg, &misp_hits, daily_baseline, &today_key);
+                match dec.route {
+                    PreScoreRoute::DirectSelect => {
+                        pre_direct_count += cand.alerts.len();
+                        out_groups.push(build_direct_select_group(
+                            &cand,
+                            &dec,
+                            &init_pre_cfg.rules_version,
+                        ));
+                    }
+                    PreScoreRoute::DropLowScore => {
+                        pre_dropped_count += cand.alerts.len();
+                        for al in &cand.alerts {
+                            dropped_alert_ids.push(al.alert_id.clone());
+                        }
+                        let sample_agent = cand
+                            .agents
+                            .first()
+                            .map(|a| a.name.clone())
+                            .unwrap_or_default();
+                        let sample_ip = cand.source_ips.first().cloned().unwrap_or_default();
+                        let rid = cand.rule_id.trim().to_owned();
+                        let t_low = cand.tenant.trim().to_ascii_lowercase();
+                        let sample_skip = cand
+                            .alerts
+                            .len()
+                            .saturating_sub(MAX_PRE_DROPPED_SAMPLE_ALERTS);
+                        let sample_alerts = cand.alerts[sample_skip..].to_vec();
+                        let sample_count = sample_alerts.len();
+                        pre_dropped_entries.push(PreDroppedEntry {
+                            key: format!("{t_low}|{rid}|{}", dec.score),
+                            tenant: cand.tenant.clone(),
+                            rule_id: rid,
+                            rule_description: cand.rule_desc.clone(),
+                            max_rule_level: cand.max_rule_level,
+                            score: dec.score,
+                            signals: dec.signals,
+                            count: cand.alerts.len(),
+                            sample_agent,
+                            sample_ip,
+                            last_seen: cand.last_seen.clone().or_else(|| Some(now_iso())),
+                            sample_count,
+                            sample_alerts,
+                        });
+                    }
+                    PreScoreRoute::GreyZone => {
+                        cand.pre_score = Some(dec.score);
+                        cand.pre_score_route = Some(dec.route.as_str().to_owned());
+                        cand.score_signals = dec.signals;
+                        grey.push(cand);
+                    }
+                }
+            }
+            grey
+        } else {
+            enriched
+        };
+
+        if cands.is_empty() {
+            continue;
+        }
+
+        cands.sort_by(|a, b| {
+            a.first_seen_ms
+                .unwrap_or(i64::MAX)
+                .cmp(&b.first_seen_ms.unwrap_or(i64::MAX))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+        });
+
+        if init_pre_cfg.embedding_dedup_enabled && cands.len() > 1 && init_ai_enabled {
+            let texts: Vec<String> = cands.iter().map(build_embedding_text).collect();
+            let emb_res = tokio::select! {
+                biased;
+                _ = wait_cancel(&mut cancel_opt) => {
+                    return AiBatchRunOutput {
+                        groups: Vec::new(),
+                        analyzed_count: 0,
+                        chunk_errors: HashMap::new(),
+                        total_chunks: 0,
+                        cancelled: true,
+                        pre_direct_count: 0,
+                        pre_dropped_count: 0,
+                        embedding_dedup_saved: 0,
+                        dropped_alert_ids: Vec::new(),
+                        pre_dropped_entries: Vec::new(),
+                        embedding_dedup_entries: Vec::new(),
+                    };
+                }
+                res = ollama.embed_texts(
+                    &init_ollama_cfg.base_url,
+                    &init_pre_cfg.embedding_model,
+                    &texts,
+                    init_ollama_cfg.timeout_sec,
+                ) => res,
+            };
+            match emb_res {
+                Ok(vectors) => {
+                    let (deduped, saved, entries) = dedup_candidates_by_embedding(
+                        cands,
+                        &vectors,
+                        init_pre_cfg.embedding_similarity_threshold,
+                    );
+                    embedding_dedup_saved += saved;
+                    embedding_dedup_entries.extend(entries);
+                    cands = deduped;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Embedding dedup skipped (fail-open)");
+                }
+            }
+        }
+
         // Sort candidates by incident locality (source IP or host/agent, 30m time bucket, rule group)
         // so related multi-rule alerts travel together in the same micro-batch.
         cands.sort_by_key(|c| {
@@ -335,15 +529,24 @@ where
         }
     }
 
-    let mut out_groups = Vec::new();
     let mut chunk_errors = HashMap::new();
     let mut processed_chunks = 0usize;
     let mut analyzed_count = 0usize;
 
     if !init_ai_enabled {
+        let rules_ver_opt = init_pre_cfg
+            .enabled
+            .then_some(init_pre_cfg.rules_version.as_str());
         for (_tenant, cands) in tenant_work {
             for cand in &cands {
-                out_groups.push(build_group_from_candidate(cand, None, false, None, None));
+                out_groups.push(build_group_from_candidate(
+                    cand,
+                    None,
+                    false,
+                    None,
+                    None,
+                    rules_ver_opt,
+                ));
             }
         }
         return AiBatchRunOutput {
@@ -352,6 +555,12 @@ where
             chunk_errors,
             total_chunks: 0,
             cancelled: false,
+            pre_direct_count,
+            pre_dropped_count,
+            embedding_dedup_saved,
+            dropped_alert_ids,
+            pre_dropped_entries,
+            embedding_dedup_entries,
         };
     }
 
@@ -360,6 +569,9 @@ where
         .map(|(_, cands)| cands.len().div_ceil(init_batch_size))
         .sum();
     let mut cancelled = false;
+    let rules_ver_opt = init_pre_cfg
+        .enabled
+        .then_some(init_pre_cfg.rules_version.as_str());
 
     'tenants: for t_idx in 0..tenant_work.len() {
         if cancel_opt.as_ref().is_some_and(CancelSignal::is_cancelled) {
@@ -401,7 +613,14 @@ where
 
             if !live_ai_enabled {
                 for cand in chunk {
-                    out_groups.push(build_group_from_candidate(cand, None, false, None, None));
+                    out_groups.push(build_group_from_candidate(
+                        cand,
+                        None,
+                        false,
+                        None,
+                        None,
+                        rules_ver_opt,
+                    ));
                 }
                 processed_chunks += 1;
                 on_progress(AiChunkProgress {
@@ -469,6 +688,7 @@ where
                     true,
                     err_reason,
                     Some(&live_ollama_cfg.model),
+                    rules_ver_opt,
                 );
                 if !grp.unanalyzed {
                     analyzed_count += grp.alert_count;
@@ -503,6 +723,12 @@ where
         chunk_errors,
         total_chunks,
         cancelled,
+        pre_direct_count,
+        pre_dropped_count,
+        embedding_dedup_saved,
+        dropped_alert_ids,
+        pre_dropped_entries,
+        embedding_dedup_entries,
     }
 }
 

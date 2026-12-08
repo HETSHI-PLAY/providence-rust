@@ -143,6 +143,24 @@ pub async fn show(
     }
 }
 
+pub async fn pre_dropped_detail(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let key = q.get("key").cloned().unwrap_or_default();
+    match engine.get_pre_dropped_detail(&key).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn embedding_dedup_detail(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let key = q.get("key").cloned().unwrap_or_default();
+    match engine.get_embedding_dedup_detail(&key).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
 pub async fn reset(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let body = match parse_json_value(&request) {
         Ok(v) => v,

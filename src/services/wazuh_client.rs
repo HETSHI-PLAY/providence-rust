@@ -572,3 +572,65 @@ pub async fn fetch_wazuh_by_ids(
         alerts,
     })
 }
+
+pub async fn fetch_wazuh_samples_by_rule_id(
+    w: &WazuhConfig,
+    rule_id: &str,
+    size: usize,
+) -> Result<Vec<AlertWrapper>, AppError> {
+    if w.url.trim().is_empty() || rule_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let rid = rule_id.trim();
+    let limit = size.clamp(1, 25);
+    let body = json!({
+        "size": limit,
+        "sort": [{ "@timestamp": { "order": "desc" } }],
+        "query": {
+            "bool": {
+                "should": [
+                    { "term": { "rule.id": rid } },
+                    { "term": { "rule.id.keyword": rid } }
+                ],
+                "minimum_should_match": 1
+            }
+        }
+    });
+
+    let url = build_wazuh_index_url(&w.url, &w.index_pattern, "/_search");
+    let auth = build_auth_header(w);
+    let (_, resp_json, _) = request_json(
+        &url,
+        reqwest::Method::POST,
+        auth.as_deref(),
+        w.allow_self_signed,
+        15_000,
+        Some(&body),
+    )
+    .await?;
+
+    let raw_hits = resp_json
+        .as_ref()
+        .and_then(|j| j.get("hits"))
+        .and_then(|h| h.get("hits"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(raw_hits
+        .into_iter()
+        .map(|hit| {
+            let src = hit.get("_source").cloned().unwrap_or_else(|| json!({}));
+            let alert_id = hit
+                .get("_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| src.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                .unwrap_or_default();
+            AlertWrapper {
+                alert_id,
+                raw_wazuh_alert: src,
+            }
+        })
+        .collect())
+}

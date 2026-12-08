@@ -592,7 +592,7 @@ async fn start_mock_ollama() -> (String, MockOllamaState) {
                             let results: Vec<Value> =
                                 candidates.iter().map(classify_candidate_mock).collect();
                             let content = json!({ "results": results }).to_string();
-                            (
+                                (
                                 StatusCode::OK,
                                 AxumJson(json!({ "message": { "role": "assistant", "content": content } })),
                             )
@@ -600,6 +600,31 @@ async fn start_mock_ollama() -> (String, MockOllamaState) {
                     }
                 },
             ),
+        )
+        .route(
+            "/api/embed",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let inputs: Vec<String> = match body.get("input") {
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect(),
+                    Some(Value::String(s)) => vec![s.clone()],
+                    _ => Vec::new(),
+                };
+                let embeddings: Vec<Vec<f32>> = inputs
+                    .iter()
+                    .map(|txt| {
+                        let low = txt.to_ascii_lowercase();
+                        if low.contains("distinct_topic_b") {
+                            vec![0.0, 1.0, 0.0]
+                        } else {
+                            vec![1.0, 0.0, 0.0]
+                        }
+                    })
+                    .collect();
+                (StatusCode::OK, AxumJson(json!({ "embeddings": embeddings })))
+            }),
         )
         .with_state(state.clone());
 
@@ -2548,6 +2573,10 @@ async fn scenario_31_incident_correlation_agent_flooding_and_encrypted_config() 
         first_seen: None,
         last_seen: None,
         ip_intel: Vec::new(),
+        pre_score: None,
+        pre_score_route: None,
+        score_signals: Vec::new(),
+        rules_version: None,
         alerts: vec![AlertWrapper {
             alert_id: "st-1".into(),
             raw_wazuh_alert: json!({ "rule": { "id": "31101", "level": 7 } }),
@@ -2572,6 +2601,10 @@ async fn scenario_31_incident_correlation_agent_flooding_and_encrypted_config() 
         first_seen: None,
         last_seen: None,
         ip_intel: Vec::new(),
+        pre_score: None,
+        pre_score_route: None,
+        score_signals: Vec::new(),
+        rules_version: None,
         alerts: vec![AlertWrapper {
             alert_id: "st-2".into(),
             raw_wazuh_alert: json!({ "rule": { "id": "31103", "level": 12 } }),
@@ -3009,4 +3042,345 @@ async fn scenario_34_cancel_active_ai_triage_poll_and_reanalyze() {
     let final_groups = q_final.json()["groups"].as_array().unwrap().clone();
     assert_eq!(final_groups.len(), 1);
     assert_eq!(final_groups[0]["unanalyzed"], true);
+}
+
+#[laravel::test]
+async fn scenario_35_playbook2_prescoring_misp_embedding_dedup_and_recall() {
+    use app::services::triage::models::{AgentRef, AlertWrapper, CandidateBucket};
+    use app::services::triage::scoring::check_frequency_spike;
+    use std::collections::BTreeMap;
+
+    // 1. Verify 7-day baseline frequency spike detection (> 3x 7-day average)
+    let mut daily_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut days = BTreeMap::new();
+    days.insert("2026-12-01".to_owned(), 2usize);
+    days.insert("2026-12-02".to_owned(), 2usize);
+    daily_counts.insert("petra|31108|app-01".to_owned(), days);
+    let cand_spike = CandidateBucket {
+        candidate_id: "c_spike".into(),
+        tenant: "petra".into(),
+        rule_id: "31108".into(),
+        rule_desc: "Anomaly spike".into(),
+        rule_groups: vec![],
+        decoders: vec![],
+        locations: vec![],
+        response_bytes: vec![],
+        first_seen: None,
+        last_seen: None,
+        first_seen_ms: None,
+        last_seen_ms: None,
+        mitre: None,
+        max_rule_level: 8,
+        normalized_path: String::new(),
+        http_statuses: BTreeMap::new(),
+        agents: vec![AgentRef {
+            id: "01".into(),
+            name: "app-01".into(),
+        }],
+        source_ips: vec![],
+        alerts: (0..7)
+            .map(|i| AlertWrapper {
+                alert_id: format!("sp-{i}"),
+                raw_wazuh_alert: json!({}),
+            })
+            .collect(),
+        samples: vec![],
+        ip_intel: vec![],
+        pre_score: None,
+        pre_score_route: None,
+        score_signals: vec![],
+        agent_keys: HashSet::new(),
+        ip_keys: HashSet::new(),
+        sample_keys: HashSet::new(),
+    };
+    let spike = check_frequency_spike(
+        Some(&daily_counts),
+        "petra",
+        "31108",
+        &cand_spike,
+        "2026-12-07",
+        3.0,
+    );
+    assert!(spike.is_some(), "7 hits vs avg 2.0 (> 3.0x) must trigger spike");
+
+    // 2. Spin up mock MISP server
+    let misp_app = Router::new()
+        .route(
+            "/servers/getVersion",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "version": "2.4.192", "perm_sync": false })),
+                )
+            }),
+        )
+        .route(
+            "/attributes/restSearch",
+            post(|AxumJson(body): AxumJson<Value>| async move {
+                let vals = body
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut attrs = Vec::new();
+                for v in vals {
+                    if v.as_str() == Some("45.88.1.9") {
+                        attrs.push(json!({
+                            "value": "45.88.1.9",
+                            "type": "ip-src",
+                            "event_id": "9012",
+                            "category": "Network activity"
+                        }));
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "response": { "Attribute": attrs } })),
+                )
+            }),
+        );
+    let misp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let misp_addr = misp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(misp_listener, misp_app).await;
+    });
+    let misp_url = format!("http://{misp_addr}");
+
+    // 3. Configure Providence with Pre-Scoring + MISP + bge-m3 embedding dedup
+    let dir = TempDirGuard::new("sc35");
+    let app = create_with_data_dir(&dir.path, &[]);
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let save_res = app
+        .post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" },
+            "preScoring": {
+                "enabled": true,
+                "rulesVersion": "v2.0-playbook2",
+                "directSelectThreshold": 5,
+                "greyZoneMin": 2,
+                "criticalAgents": ["app-01"],
+                "knownNoiseRuleIds": ["31533"],
+                "mispEnabled": true,
+                "mispUrl": misp_url,
+                "mispApiKey": "secret-misp-key-123",
+                "mispAllowSelfSigned": true,
+                "embeddingDedupEnabled": true,
+                "embeddingModel": "bge-m3",
+                "embeddingSimilarityThreshold": 0.90
+            }
+        }))
+        .await;
+    save_res.assert_ok();
+    let cfg_json = save_res.json()["config"].clone();
+    assert_eq!(cfg_json["preScoring"]["enabled"], true);
+    assert_eq!(cfg_json["preScoring"]["mispHasApiKey"], true);
+    assert!(cfg_json["preScoring"].get("mispApiKey").is_none());
+
+    let disk_cfg = std::fs::read_to_string(dir.path.join("triage_config.json")).unwrap();
+    assert!(!disk_cfg.contains("secret-misp-key-123"));
+    assert!(disk_cfg.contains("enc:v1:"));
+
+    let misp_test = app
+        .post("/api/triage/test-misp")
+        .json(json!({}))
+        .await;
+    misp_test.assert_ok();
+    assert_eq!(misp_test.json()["ok"], true);
+    assert_eq!(misp_test.json()["version"], "2.4.192");
+
+    // 4. Send 4 alerts covering Direct Select (>=5), Drop (<2), and 2 Grey Zone merged via embedding dedup
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "sc35-direct",
+                &format_ms_iso(now_val - 40_000),
+                Some("petra"),
+                "web-01",
+                "31106",
+                12,
+                "Active RCE + MISP C2",
+                "/shell.php",
+                "45.88.1.9",
+                "200",
+                "curl/8.0",
+                "GET /shell.php from 45.88.1.9",
+            ),
+            make_hit(
+                "sc35-noise",
+                &format_ms_iso(now_val - 30_000),
+                Some("petra"),
+                "web-01",
+                "31533",
+                7,
+                "Known noisy health poll",
+                "/health-check",
+                "198.51.100.12",
+                "200",
+                "Mozilla/5.0",
+                "GET /health-check",
+            ),
+            make_hit(
+                "sc35-grey-1",
+                &format_ms_iso(now_val - 20_000),
+                Some("petra"),
+                "app-01",
+                "31108",
+                8,
+                "Anomalous access on app-01",
+                "/admin/debug",
+                "198.51.100.20",
+                "403",
+                "python-requests/2.31",
+                "GET /admin/debug blocked",
+            ),
+            make_hit(
+                "sc35-grey-2",
+                &format_ms_iso(now_val - 10_000),
+                Some("petra"),
+                "app-01",
+                "31109",
+                8,
+                "Anomalous access variant on app-01",
+                "/admin/debug2",
+                "198.51.100.21",
+                "403",
+                "python-requests/2.31",
+                "GET /admin/debug2 blocked",
+            ),
+        ])
+        .await;
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+    let pj = poll_res.json();
+    assert_eq!(pj["fetchedCount"], 4);
+    assert_eq!(pj["preDirectCount"], 1);
+    assert_eq!(pj["preDroppedCount"], 1);
+    assert_eq!(pj["embeddingDedupSaved"], 1);
+
+    let reqs = ollama.requests.lock().await;
+    assert_eq!(reqs.len(), 1, "Only 1 deduplicated grey-zone batch must reach Ollama /api/chat");
+    let chat_req_str = reqs[0].to_string();
+    assert!(chat_req_str.contains("pre_score"), "Grey-zone Ollama payload must include pre_score");
+    assert!(chat_req_str.contains("score_signals"), "Grey-zone Ollama payload must include score_signals");
+    drop(reqs);
+
+    let stats_res = app.get("/api/triage/stats").await;
+    stats_res.assert_ok();
+    let sj = stats_res.json();
+    assert_eq!(sj["summary"]["preDroppedAlerts"], 1);
+    let dropped_entries = sj["preDroppedEntries"].as_array().unwrap();
+    assert_eq!(dropped_entries.len(), 1);
+    assert_eq!(dropped_entries[0]["ruleId"], "31533");
+    assert_eq!(dropped_entries[0]["count"], 1);
+    assert_eq!(dropped_entries[0]["sampleAgent"], "web-01");
+    assert_eq!(dropped_entries[0]["sampleIp"], "198.51.100.12");
+    assert_eq!(dropped_entries[0]["sampleCount"], 1);
+    assert!(dropped_entries[0].get("sampleAlerts").is_none());
+
+    let drop_key = dropped_entries[0]["key"].as_str().unwrap();
+    let drop_detail = app
+        .get(format!("/api/triage/prescoring/dropped?key={drop_key}"))
+        .await;
+    drop_detail.assert_ok();
+    let ddj = drop_detail.json();
+    assert_eq!(ddj["ok"], true);
+    let dd_alerts = ddj["alerts"].as_array().unwrap();
+    assert_eq!(dd_alerts.len(), 1);
+    assert_eq!(dd_alerts[0]["alert_id"], "sc35-noise");
+    assert_eq!(dd_alerts[0]["raw_wazuh_alert"]["rule"]["id"], "31533");
+
+    assert_eq!(sj["summary"]["embeddingDedupSavedTotal"], 1);
+    let dedup_entries = sj["embeddingDedupEntries"].as_array().unwrap();
+    assert_eq!(dedup_entries.len(), 1);
+    assert_eq!(dedup_entries[0]["representativeRuleId"], "31108");
+    assert_eq!(dedup_entries[0]["mergedRuleId"], "31109");
+    assert_eq!(dedup_entries[0]["mergedCandidates"], 1);
+    assert_eq!(dedup_entries[0]["mergedAlerts"], 1);
+    assert!(dedup_entries[0]["similarity"].as_f64().unwrap() >= 0.99);
+    assert_eq!(dedup_entries[0]["sampleCount"], 2);
+    assert!(dedup_entries[0].get("sampleAlerts").is_none());
+
+    let dedup_key = dedup_entries[0]["key"].as_str().unwrap();
+    let dedup_detail = app
+        .get(format!("/api/triage/prescoring/dedup?key={dedup_key}"))
+        .await;
+    dedup_detail.assert_ok();
+    let dded = dedup_detail.json();
+    assert_eq!(dded["ok"], true);
+    let dded_alerts = dded["alerts"].as_array().unwrap();
+    assert_eq!(dded_alerts.len(), 2);
+    let dded_ids: Vec<&str> = dded_alerts
+        .iter()
+        .filter_map(|a| a["alert_id"].as_str())
+        .collect();
+    assert!(dded_ids.contains(&"sc35-grey-2"));
+    assert!(dded_ids.contains(&"sc35-grey-1"));
+
+    let missing_dedup = app
+        .get("/api/triage/prescoring/dedup?key=nonexistent")
+        .await;
+    assert_eq!(missing_dedup.status().as_u16(), 404);
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    // 1 direct-select group + 1 deduplicated grey-zone group (noise dropped)
+    assert_eq!(groups.len(), 2);
+    let direct_grp = groups
+        .iter()
+        .find(|g| g["pre_score_route"] == "direct_select")
+        .expect("missing direct_select group");
+    assert_eq!(direct_grp["verdict"], "TRUE_POSITIVE");
+    assert_eq!(direct_grp["pre_score"], 6);
+    assert_eq!(direct_grp["ai_model"], "rule-engine:v2.0-playbook2");
+    assert_eq!(direct_grp["rules_version"], "v2.0-playbook2");
+
+    let grey_grp = groups
+        .iter()
+        .find(|g| g["pre_score_route"] == "grey_zone")
+        .expect("missing grey_zone group");
+    assert_eq!(grey_grp["pre_score"], 2);
+    assert_eq!(grey_grp["alert_count"], 2);
+
+    // 5. Evaluate verdicts & check Recall % KPI
+    let gid1 = direct_grp["group_id"].as_str().unwrap().to_owned();
+    let gid2 = grey_grp["group_id"].as_str().unwrap().to_owned();
+    app.post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": gid1,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 5,
+            "applyVerdict": false
+        }))
+        .await
+        .assert_ok();
+    app.post("/api/triage/evaluations")
+        .json(json!({
+            "groupId": gid2,
+            "source": "queue",
+            "analystVerdict": "TRUE_POSITIVE",
+            "score": 3,
+            "applyVerdict": false
+        }))
+        .await
+        .assert_ok();
+
+    let eval_res = app.get("/api/triage/evaluations").await;
+    eval_res.assert_ok();
+    let ev_json = eval_res.json();
+    // Both actual TP; direct_grp is TP/TP, grey_grp is NEEDS_REVIEW/TP => strict TP recall = 50.0%, escalation recall = 100.0%
+    assert_eq!(ev_json["summary"]["tpRecallPct"], 50.0);
+    assert_eq!(ev_json["summary"]["escalationRecallPct"], 100.0);
+    assert_eq!(ev_json["summary"]["falseNegativeCount"], 1);
 }
