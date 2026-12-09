@@ -2030,6 +2030,9 @@
     if ($('#trg-ps-grey-min')) $('#trg-ps-grey-min').value = String(ps.greyZoneMin ?? 2);
     if ($('#trg-ps-w-sev')) $('#trg-ps-w-sev').value = String(ps.weightHighSeverity ?? 3);
     if ($('#trg-ps-w-ioc')) $('#trg-ps-w-ioc').value = String(ps.weightIocMatch ?? 3);
+    if ($('#trg-ps-w-ip-susp')) $('#trg-ps-w-ip-susp').value = String(ps.weightIpSuspicious ?? 2);
+    if ($('#trg-ps-ip-high')) $('#trg-ps-ip-high').value = String(ps.ipIntelHighThreshold ?? 75);
+    if ($('#trg-ps-ip-susp')) $('#trg-ps-ip-susp').value = String(ps.ipIntelSuspiciousThreshold ?? 40);
     if ($('#trg-ps-w-mitre')) $('#trg-ps-w-mitre').value = String(ps.weightMitrePriority ?? 2);
     if ($('#trg-ps-w-agent')) $('#trg-ps-w-agent').value = String(ps.weightCriticalAgent ?? 2);
     if ($('#trg-ps-w-spike')) $('#trg-ps-w-spike').value = String(ps.weightFrequencySpike ?? 2);
@@ -2374,6 +2377,9 @@
       greyZoneMin: parseNumOr($('#trg-ps-grey-min')?.value, 2),
       weightHighSeverity: parseNumOr($('#trg-ps-w-sev')?.value, 3),
       weightIocMatch: parseNumOr($('#trg-ps-w-ioc')?.value, 3),
+      weightIpSuspicious: parseNumOr($('#trg-ps-w-ip-susp')?.value, 2),
+      ipIntelHighThreshold: parseNumOr($('#trg-ps-ip-high')?.value, 75),
+      ipIntelSuspiciousThreshold: parseNumOr($('#trg-ps-ip-susp')?.value, 40),
       weightMitrePriority: parseNumOr($('#trg-ps-w-mitre')?.value, 2),
       weightCriticalAgent: parseNumOr($('#trg-ps-w-agent')?.value, 2),
       weightFrequencySpike: parseNumOr($('#trg-ps-w-spike')?.value, 2),

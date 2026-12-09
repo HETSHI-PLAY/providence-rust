@@ -534,6 +534,12 @@ pub struct PreScoringConfig {
     pub weight_high_severity: i32,
     #[serde(default = "default_weight_ioc_match")]
     pub weight_ioc_match: i32,
+    #[serde(default = "default_weight_ip_suspicious")]
+    pub weight_ip_suspicious: i32,
+    #[serde(default = "default_ip_intel_high_threshold")]
+    pub ip_intel_high_threshold: i64,
+    #[serde(default = "default_ip_intel_suspicious_threshold")]
+    pub ip_intel_suspicious_threshold: i64,
     #[serde(default = "default_weight_mitre_priority")]
     pub weight_mitre_priority: i32,
     #[serde(default = "default_weight_critical_agent")]
@@ -583,6 +589,15 @@ fn default_weight_high_severity() -> i32 {
 fn default_weight_ioc_match() -> i32 {
     3
 }
+fn default_weight_ip_suspicious() -> i32 {
+    2
+}
+fn default_ip_intel_high_threshold() -> i64 {
+    75
+}
+fn default_ip_intel_suspicious_threshold() -> i64 {
+    40
+}
 fn default_weight_mitre_priority() -> i32 {
     2
 }
@@ -626,6 +641,9 @@ impl Default for PreScoringConfig {
             grey_zone_min: 2,
             weight_high_severity: 3,
             weight_ioc_match: 3,
+            weight_ip_suspicious: 2,
+            ip_intel_high_threshold: 75,
+            ip_intel_suspicious_threshold: 40,
             weight_mitre_priority: 2,
             weight_critical_agent: 2,
             weight_frequency_spike: 2,
@@ -655,6 +673,9 @@ pub struct ClientPreScoringConfig {
     pub grey_zone_min: i32,
     pub weight_high_severity: i32,
     pub weight_ioc_match: i32,
+    pub weight_ip_suspicious: i32,
+    pub ip_intel_high_threshold: i64,
+    pub ip_intel_suspicious_threshold: i64,
     pub weight_mitre_priority: i32,
     pub weight_critical_agent: i32,
     pub weight_frequency_spike: i32,
@@ -682,6 +703,9 @@ impl From<&PreScoringConfig> for ClientPreScoringConfig {
             grey_zone_min: c.grey_zone_min,
             weight_high_severity: c.weight_high_severity,
             weight_ioc_match: c.weight_ioc_match,
+            weight_ip_suspicious: c.weight_ip_suspicious,
+            ip_intel_high_threshold: c.ip_intel_high_threshold,
+            ip_intel_suspicious_threshold: c.ip_intel_suspicious_threshold,
             weight_mitre_priority: c.weight_mitre_priority,
             weight_critical_agent: c.weight_critical_agent,
             weight_frequency_spike: c.weight_frequency_spike,

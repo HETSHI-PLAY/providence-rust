@@ -197,11 +197,13 @@ pub fn score_candidate(
     }
 
     let mut matched_iocs = Vec::new();
+    let mut from_misp = false;
     if !misp_hits.is_empty() {
         for al in &cand.alerts {
             for ioc in extract_iocs_from_alert(&al.raw_wazuh_alert) {
                 if let Some(hit) = misp_hits.get(&ioc) {
                     matched_iocs.push(format!("MISP:{} ({})", hit.value, hit.ioc_type));
+                    from_misp = true;
                     break;
                 }
             }
@@ -210,24 +212,64 @@ pub fn score_candidate(
             }
         }
     }
+
+    let best_intel = cand.ip_intel.iter().max_by_key(|i| {
+        (
+            i.has_critical_outcome,
+            i.composite_score,
+            i.abuse_score.unwrap_or(0),
+        )
+    });
+    let fmt_intel = |intel: &crate::services::triage::models::IpIntelSummary| -> String {
+        let abuse = intel
+            .abuse_score
+            .map(|a| format!(", abuse {a}"))
+            .unwrap_or_default();
+        format!(
+            "Neuropetra:{} ({}, risk {}{})",
+            intel.ip, intel.verdict, intel.composite_score, abuse
+        )
+    };
+
     if matched_iocs.is_empty()
-        && let Some(intel) = cand.ip_intel.iter().find(|i| {
-            i.verdict.eq_ignore_ascii_case("malicious") || i.has_critical_outcome
-        })
+        && let Some(intel) = best_intel
     {
-        matched_iocs.push(format!(
-            "IPIntel:{} ({}, score {})",
-            intel.ip, intel.verdict, intel.composite_score
-        ));
+        let v_low = intel.verdict.trim().to_ascii_lowercase();
+        let is_high_risk = intel.has_critical_outcome
+            || intel.composite_score >= cfg.ip_intel_high_threshold.clamp(1, 100)
+            || matches!(v_low.as_str(), "malicious" | "critical" | "high");
+        if is_high_risk {
+            matched_iocs.push(fmt_intel(intel));
+        }
     }
+
     if !matched_iocs.is_empty() {
         score += cfg.weight_ioc_match;
         signals.push(ScoreSignal {
             code: "ioc_match".into(),
-            label: "IOC Match".into(),
+            label: if from_misp {
+                "IOC Match".into()
+            } else {
+                "IP Intel High Risk".into()
+            },
             weight: cfg.weight_ioc_match,
             detail: matched_iocs.join(", "),
         });
+    } else if cfg.weight_ip_suspicious != 0
+        && let Some(intel) = best_intel
+    {
+        let v_low = intel.verdict.trim().to_ascii_lowercase();
+        let is_suspicious = intel.composite_score >= cfg.ip_intel_suspicious_threshold.clamp(1, 100)
+            || matches!(v_low.as_str(), "suspicious" | "medium");
+        if is_suspicious {
+            score += cfg.weight_ip_suspicious;
+            signals.push(ScoreSignal {
+                code: "ip_intel_suspicious".into(),
+                label: "IP Intel Suspicious".into(),
+                weight: cfg.weight_ip_suspicious,
+                detail: fmt_intel(intel),
+            });
+        }
     }
 
     let mitre_ids = extract_mitre_ids(cand.mitre.as_ref());

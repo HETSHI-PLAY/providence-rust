@@ -3384,3 +3384,205 @@ async fn scenario_35_playbook2_prescoring_misp_embedding_dedup_and_recall() {
     assert_eq!(ev_json["summary"]["escalationRecallPct"], 100.0);
     assert_eq!(ev_json["summary"]["falseNegativeCount"], 1);
 }
+
+#[laravel::test]
+async fn scenario_36_neuropetra_ip_risk_score_prescoring_replaces_misp() {
+    let dir = TempDirGuard::new("sc36");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let sidecar_router = Router::new().route(
+        "/ip-intel",
+        get(
+            |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                let ips_param = params.get("ips").cloned().unwrap_or_default();
+                let mut cached = serde_json::Map::new();
+                for ip in ips_param
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if ip == "203.0.113.88" {
+                        cached.insert(
+                            ip.to_owned(),
+                            json!({
+                                "risk_score": 82,
+                                "abuse_score": 95,
+                                "country_code": "RU"
+                            }),
+                        );
+                    } else if ip == "198.51.100.49" {
+                        cached.insert(
+                            ip.to_owned(),
+                            json!({
+                                "risk_score": 49,
+                                "abuse_score": 100,
+                                "country_code": "SG"
+                            }),
+                        );
+                    } else if ip == "198.51.100.10" {
+                        cached.insert(
+                            ip.to_owned(),
+                            json!({
+                                "risk_score": 12,
+                                "country_code": "US"
+                            }),
+                        );
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({
+                        "status": "ok",
+                        "connected": true,
+                        "cached": cached
+                    })),
+                )
+            },
+        ),
+    );
+    let sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sidecar_addr = sidecar_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(sidecar_listener, sidecar_router).await;
+    });
+    let sidecar_url = format!("http://{sidecar_addr}");
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    let save_res = app
+        .post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" },
+            "ipIntel": {
+                "enabled": true,
+                "mode": "sidecar",
+                "sidecarUrl": sidecar_url,
+                "queryTimeoutSec": 5,
+                "cacheTtlSec": 300
+            },
+            "preScoring": {
+                "enabled": true,
+                "mispEnabled": false,
+                "directSelectThreshold": 5,
+                "greyZoneMin": 2,
+                "weightIocMatch": 3,
+                "weightIpSuspicious": 2,
+                "ipIntelHighThreshold": 75,
+                "ipIntelSuspiciousThreshold": 40
+            }
+        }))
+        .await;
+    save_res.assert_ok();
+
+    let cfg_res = app.get("/api/triage/config").await;
+    cfg_res.assert_ok();
+    let ps_cfg = &cfg_res.json()["config"]["preScoring"];
+    assert_eq!(ps_cfg["mispEnabled"], false);
+    assert_eq!(ps_cfg["weightIpSuspicious"], 2);
+    assert_eq!(ps_cfg["ipIntelHighThreshold"], 75);
+    assert_eq!(ps_cfg["ipIntelSuspiciousThreshold"], 40);
+
+    let now_val = now_ms();
+    let mut hit_high = make_hit(
+        "sc36-high",
+        &format_ms_iso(now_val - 30_000),
+        Some("sgu"),
+        "web-01",
+        "31108",
+        8,
+        "Exploit attempt from high risk IP",
+        "/wp-login.php",
+        "203.0.113.88",
+        "200",
+        "curl/8.0",
+        "POST /wp-login.php",
+    );
+    hit_high["_source"]["rule"]
+        .as_object_mut()
+        .unwrap()
+        .insert("mitre".into(), json!({ "id": ["T1190"] }));
+
+    wazuh
+        .set_hits(vec![
+            hit_high,
+            make_hit(
+                "sc36-susp",
+                &format_ms_iso(now_val - 20_000),
+                Some("sgu"),
+                "web-01",
+                "31510",
+                8,
+                "Brute Force on WP Login",
+                "/wp-login.php",
+                "198.51.100.49",
+                "200",
+                "python-requests/2.31",
+                "POST /wp-login.php",
+            ),
+            make_hit(
+                "sc36-low",
+                &format_ms_iso(now_val - 10_000),
+                Some("sgu"),
+                "web-01",
+                "31101",
+                7,
+                "Benign 400 error",
+                "/api/public/ping",
+                "198.51.100.10",
+                "400",
+                "Mozilla/5.0",
+                "GET /api/public/ping 400",
+            ),
+        ])
+        .await;
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+    let pj = poll_res.json();
+    assert_eq!(pj["preDirectCount"], 1);
+    assert_eq!(pj["preDroppedCount"], 1);
+
+    let reqs = ollama.requests.lock().await;
+    assert_eq!(reqs.len(), 1, "Only the Suspicious grey-zone IP alert should reach Ollama");
+    let chat_req_str = reqs[0].to_string();
+    assert!(chat_req_str.contains("ip_intel_suspicious"));
+    drop(reqs);
+
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(groups.len(), 2);
+
+    let direct_grp = groups
+        .iter()
+        .find(|g| g["pre_score_route"] == "direct_select")
+        .expect("missing direct_select group");
+    assert_eq!(direct_grp["pre_score"], 5);
+    let direct_sigs = direct_grp["score_signals"].as_array().unwrap();
+    let direct_ioc = direct_sigs
+        .iter()
+        .find(|s| s["code"] == "ioc_match")
+        .expect("missing ioc_match signal on direct_select group");
+    let direct_detail = direct_ioc["detail"].as_str().unwrap();
+    assert!(direct_detail.contains("Neuropetra:203.0.113.88"));
+    assert!(direct_detail.contains("risk 82"));
+
+    let grey_grp = groups
+        .iter()
+        .find(|g| g["pre_score_route"] == "grey_zone")
+        .expect("missing grey_zone group");
+    assert_eq!(grey_grp["pre_score"], 2);
+    let grey_sigs = grey_grp["score_signals"].as_array().unwrap();
+    let susp_sig = grey_sigs
+        .iter()
+        .find(|s| s["code"] == "ip_intel_suspicious")
+        .expect("missing ip_intel_suspicious signal on grey_zone group");
+    let susp_detail = susp_sig["detail"].as_str().unwrap();
+    assert!(susp_detail.contains("Neuropetra:198.51.100.49"));
+    assert!(susp_detail.contains("risk 49"));
+}

@@ -12,9 +12,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet"
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261208g" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261208g" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261208g" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261208h" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261208h" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261208h" />
 </head>
 
 <body>
@@ -743,9 +743,13 @@
                         <span class="ps-weight-label">Lv &gt;= 12</span>
                         <input type="number" id="trg-ps-w-sev" min="-20" max="20" step="1" />
                       </label>
-                      <label class="ps-weight-cell" for="trg-ps-w-ioc">
-                        <span class="ps-weight-label">IOC MISP/Intel</span>
+                      <label class="ps-weight-cell" for="trg-ps-w-ioc" title="Bobot jika Risk Score Neuropetra >= ambang High Risk, critical outcome, atau cocok IOC MISP">
+                        <span class="ps-weight-label">IP High / MISP</span>
                         <input type="number" id="trg-ps-w-ioc" min="-20" max="20" step="1" />
+                      </label>
+                      <label class="ps-weight-cell" for="trg-ps-w-ip-susp" title="Bobot jika Risk Score Neuropetra berada di rentang Suspicious (>= ambang Suspicious)">
+                        <span class="ps-weight-label">IP Suspicious</span>
+                        <input type="number" id="trg-ps-w-ip-susp" min="-20" max="20" step="1" />
                       </label>
                       <label class="ps-weight-cell" for="trg-ps-w-mitre">
                         <span class="ps-weight-label">MITRE Prioritas</span>
@@ -768,6 +772,21 @@
                         <input type="number" id="trg-ps-w-noise" min="-20" max="20" step="1" />
                       </label>
                     </div>
+                  </div>
+
+                  <div class="field field-full">
+                    <span class="field-label">Ambang Risk Score Neuropetra IP Intel (0–100, Pengganti MISP)</span>
+                    <div class="ps-threshold-row">
+                      <label class="ps-threshold-item" for="trg-ps-ip-high">
+                        <span class="field-hint">High Risk / Malicious (&gt;=)</span>
+                        <input type="number" id="trg-ps-ip-high" class="trg-num-sm" min="1" max="100" step="1" />
+                      </label>
+                      <label class="ps-threshold-item" for="trg-ps-ip-susp">
+                        <span class="field-hint">Suspicious / Menengah (&gt;=)</span>
+                        <input type="number" id="trg-ps-ip-susp" class="trg-num-sm" min="1" max="100" step="1" />
+                      </label>
+                    </div>
+                    <span class="field-hint">Otomatis memakai skor risiko dari <strong>IP Intel Lokal (Neuropetra)</strong> selama fitur IP Intel aktif — tidak wajib menyalakan MISP.</span>
                   </div>
 
                   <label class="field field-full">
@@ -795,7 +814,7 @@
                   <div>
                     <h3 id="ps-card-misp-title" class="ps-section-title">Threat Intelligence (MISP IOC)</h3>
                     <p class="ps-section-desc">Cocokkan IP, hash, dan domain dengan server MISP (<code
-                        class="mono">POST /attributes/restSearch</code>).</p>
+                        class="mono">POST /attributes/restSearch</code>). (Opsional jika sudah menggunakan Risk Score Neuropetra IP Intel.)</p>
                   </div>
                   <label class="ps-toggle" for="trg-ps-misp-enabled">
                     <input type="checkbox" id="trg-ps-misp-enabled" />
@@ -2340,9 +2359,9 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261208g"></script>
-  <script src="/js/app.js?v=20261208g"></script>
-  <script src="/js/triage-ui.js?v=20261208g"></script>
+  <script src="/config.js?v=20261208h"></script>
+  <script src="/js/app.js?v=20261208h"></script>
+  <script src="/js/triage-ui.js?v=20261208h"></script>
 </body>
 
 </html>

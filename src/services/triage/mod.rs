@@ -768,6 +768,25 @@ impl TriageEngine {
                 if let Some(v) = ps_obj.get("weightIocMatch").and_then(Value::as_i64) {
                     next_cfg.pre_scoring.weight_ioc_match = (v as i32).clamp(-20, 20);
                 }
+                if let Some(v) = ps_obj.get("weightIpSuspicious").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_ip_suspicious = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("ipIntelHighThreshold").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.ip_intel_high_threshold = v.clamp(1, 100);
+                    if next_cfg.pre_scoring.ip_intel_suspicious_threshold
+                        > next_cfg.pre_scoring.ip_intel_high_threshold
+                    {
+                        next_cfg.pre_scoring.ip_intel_suspicious_threshold =
+                            next_cfg.pre_scoring.ip_intel_high_threshold;
+                    }
+                }
+                if let Some(v) = ps_obj
+                    .get("ipIntelSuspiciousThreshold")
+                    .and_then(Value::as_i64)
+                {
+                    let max_s = next_cfg.pre_scoring.ip_intel_high_threshold.clamp(1, 100);
+                    next_cfg.pre_scoring.ip_intel_suspicious_threshold = v.clamp(1, max_s);
+                }
                 if let Some(v) = ps_obj.get("weightMitrePriority").and_then(Value::as_i64) {
                     next_cfg.pre_scoring.weight_mitre_priority = (v as i32).clamp(-20, 20);
                 }
