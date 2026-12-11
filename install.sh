@@ -11,6 +11,7 @@ MIN_RUSTC_VERSION="1.99.0"
 MODE=""
 NON_INTERACTIVE=0
 ENV_CREATED=0
+NEED_APP_KEY=0
 ADMIN_PLAIN_PW=""
 FINAL_PORT="9999"
 
@@ -114,10 +115,15 @@ get_env_var() {
 # Tulis ulang KEY=VALUE secara atomik tanpa sed agar karakter /, +, =, $, & tetap aman
 set_env_var() {
   local file="$1" key="$2" value="$3"
-  local dir tmp found=0 line
+  local dir tmp found=0 line atomic=1
   dir="$(dirname "$file")"
-  mkdir -p "$dir"
-  tmp="$(mktemp "$dir/.env.tmp.XXXXXX")"
+  mkdir -p "$dir" 2>/dev/null || true
+  if [[ -w "$dir" ]]; then
+    tmp="$(mktemp "$dir/.env.tmp.XXXXXX")"
+  else
+    tmp="$(mktemp "${TMPDIR:-/tmp}/.env.tmp.XXXXXX")"
+    atomic=0
+  fi
 
   if [[ -f "$file" ]]; then
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -135,8 +141,13 @@ set_env_var() {
     printf '%s=%s\n' "$key" "$value" >> "$tmp"
   fi
 
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$file"
+  if (( atomic == 1 )); then
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$file"
+  else
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+  fi
 }
 
 generate_app_key() {
@@ -197,25 +208,44 @@ has_existing_pg_volume() {
 }
 
 prepare_env() {
+  local env_dir owner_user owner_group cur_user_name cur_group_name
+  env_dir="$(dirname "$ENV_FILE")"
+  if { [[ -f "$ENV_FILE" ]] && [[ ! -w "$ENV_FILE" ]]; } || { [[ ! -f "$ENV_FILE" ]] && [[ ! -w "$env_dir" ]]; }; then
+    owner_user="$(stat -c '%U' "$env_dir" 2>/dev/null || echo 'user lain')"
+    owner_group="$(stat -c '%G' "$env_dir" 2>/dev/null || echo "$owner_user")"
+    cur_user_name="$(id -un)"
+    cur_group_name="$(id -gn)"
+    log_err "User '${cur_user_name}' tidak memiliki izin tulis ke '${env_dir}' (pemilik: ${owner_user}:${owner_group})."
+    cat >&2 <<EOF
+Pilih salah satu cara berikut untuk melanjutkan:
+  1) Ambil alih kepemilikan folder project ke user Anda saat ini:
+       sudo chown -R ${cur_user_name}:${cur_group_name} "${env_dir}"
+       ./install.sh
+  2) Atau jalankan installer sebagai pemilik folder:
+       sudo -u ${owner_user} ./install.sh
+EOF
+    exit 1
+  fi
+
   if [[ ! -f "$ENV_FILE" ]]; then
     if [[ ! -f "$ENV_EXAMPLE" ]]; then
       log_err "File .env.example tidak ditemukan di $SCRIPT_DIR"
       exit 1
     fi
     cp "$ENV_EXAMPLE" "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     ENV_CREATED=1
     log_ok "Membuat .env dari .env.example"
   else
-    chmod 600 "$ENV_FILE" || true
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     log_info "Menggunakan .env yang sudah ada (rahasia existing tetap dipertahankan)"
   fi
 
   local cur_app_key cur_pg_pw cur_port cur_user cur_hash cur_pw cur_cookie_secure
   cur_app_key="$(get_env_var "$ENV_FILE" "APP_KEY")"
   if [[ -z "$cur_app_key" ]]; then
-    set_env_var "$ENV_FILE" "APP_KEY" "$(generate_app_key)"
-    log_ok "APP_KEY acak (AES-256-GCM) berhasil dibuat di .env"
+    NEED_APP_KEY=1
+    log_info "APP_KEY belum diisi — akan digenerate memakai perintah 'key:generate' bawaan Laravel for Rust."
   fi
 
   # Pastikan setting LAN & DHCP selalu rapi tanpa mengubah nilai non-kosong milik user
@@ -292,7 +322,11 @@ prepare_env() {
 }
 
 extract_scrypt_hash() {
-  grep -E '^scrypt\$[0-9a-fA-F]+\$[0-9a-fA-F]+' | tail -n 1 | tr -d '\r\n'
+  tr -d '\r' | grep -E '^scrypt\$[0-9a-fA-F]+\$[0-9a-fA-F]+' | tail -n 1 | tr -d '\n'
+}
+
+extract_app_key() {
+  tr -d '\r' | grep -E '^base64:[A-Za-z0-9+/=]{40,}$' | tail -n 1 | tr -d '\n'
 }
 
 install_docker() {
@@ -320,6 +354,24 @@ EOF
 
   log_info "Membangun image Docker Providence..."
   docker compose -f "$SCRIPT_DIR/docker-compose.yml" build providence
+
+  if (( NEED_APP_KEY == 1 )); then
+    log_info "Membuat APP_KEY menggunakan laravel-rust (providence key:generate --show)..."
+    local key_out app_key
+    key_out="$(
+      docker compose -f "$SCRIPT_DIR/docker-compose.yml" run --rm --no-deps -T \
+        -e AUTH_ENABLED=false -e PGHOST= -e DATABASE_URL= \
+        providence providence key:generate --show 2>/dev/null || true
+    )"
+    app_key="$(printf '%s\n' "$key_out" | extract_app_key || true)"
+    if [[ -n "$app_key" ]]; then
+      set_env_var "$ENV_FILE" "APP_KEY" "$app_key"
+      log_ok "APP_KEY berhasil dibuat via laravel-rust (key:generate) dan disimpan di .env"
+    else
+      set_env_var "$ENV_FILE" "APP_KEY" "$(generate_app_key)"
+      log_warn "Gagal menjalankan key:generate di container; fallback membuat APP_KEY via openssl/urandom."
+    fi
+  fi
 
   if [[ -n "$ADMIN_PLAIN_PW" ]]; then
     log_info "Membuat scrypt ADMIN_PASSWORD_HASH dari container..."
@@ -436,6 +488,24 @@ install_native() {
     exit 1
   fi
   log_ok "Build selesai: $bin_path"
+
+  if (( NEED_APP_KEY == 1 )); then
+    log_info "Membuat APP_KEY menggunakan laravel-rust (key:generate --show)..."
+    local key_out app_key
+    key_out="$(
+      cd "$SCRIPT_DIR" && \
+        AUTH_ENABLED=false PGHOST= DATABASE_URL= \
+        "$bin_path" key:generate --show 2>/dev/null || true
+    )"
+    app_key="$(printf '%s\n' "$key_out" | extract_app_key || true)"
+    if [[ -n "$app_key" ]]; then
+      set_env_var "$ENV_FILE" "APP_KEY" "$app_key"
+      log_ok "APP_KEY berhasil dibuat via laravel-rust (key:generate) dan disimpan di .env"
+    else
+      set_env_var "$ENV_FILE" "APP_KEY" "$(generate_app_key)"
+      log_warn "Gagal menjalankan key:generate; fallback membuat APP_KEY via openssl/urandom."
+    fi
+  fi
 
   if [[ -n "$ADMIN_PLAIN_PW" ]]; then
     log_info "Membuat scrypt ADMIN_PASSWORD_HASH..."

@@ -14,7 +14,7 @@ Implementasi ulang **Providence AI Triage** menggunakan framework resmi [Laravel
 
 ## Instalasi Cepat (`install.sh`)
 
-Untuk setup otomatis pada mesin baru (mengisi `.env`, `APP_KEY`, hash password admin, dan memilih mode Docker atau Native Rust):
+Untuk setup otomatis pada mesin baru (mengisi `.env`, membuat `APP_KEY` via perintah `key:generate --show` bawaan Laravel for Rust, hash password admin via `hash-credential`, dan memilih mode Docker atau Native Rust):
 
 ```bash
 chmod +x install.sh
