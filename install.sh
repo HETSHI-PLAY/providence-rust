@@ -148,6 +148,9 @@ set_env_var() {
     cat "$tmp" > "$file"
     rm -f "$tmp"
   fi
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    chown "${SUDO_USER}:${SUDO_USER}" "$file" 2>/dev/null || chown "${SUDO_USER}" "$file" 2>/dev/null || true
+  fi
 }
 
 generate_app_key() {
@@ -234,6 +237,9 @@ EOF
     fi
     cp "$ENV_EXAMPLE" "$ENV_FILE"
     chmod 600 "$ENV_FILE" 2>/dev/null || true
+    if [[ -n "${SUDO_USER:-}" ]]; then
+      chown "${SUDO_USER}:${SUDO_USER}" "$ENV_FILE" 2>/dev/null || chown "${SUDO_USER}" "$ENV_FILE" 2>/dev/null || true
+    fi
     ENV_CREATED=1
     log_ok "Membuat .env dari .env.example"
   else
@@ -405,7 +411,10 @@ EOF
       fi
       sleep 1
     done
-    log_warn "Healthcheck belum merespons setelah 30 detik. Cek log dengan: docker compose logs -f providence"
+    log_err "Container Providence gagal merespons healthcheck di http://127.0.0.1:${FINAL_PORT}/healthz setelah 30 detik."
+    printf '--- Log terakhir container providence ---\n' >&2
+    docker compose -f "$SCRIPT_DIR/docker-compose.yml" logs --tail=20 providence >&2 || true
+    exit 1
   fi
 }
 

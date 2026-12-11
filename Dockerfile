@@ -34,7 +34,7 @@ ENV APP_NAME="Providence" \
     SERVER_PORT=9999 \
     DATA_DIR=/app/data
 
-RUN mkdir -p /app/data && chown -R nobody:nogroup /app
+RUN chmod 0755 /usr/local/bin/providence && mkdir -p /app/data && chown -R nobody:nogroup /app
 
 USER nobody
 EXPOSE 9999
