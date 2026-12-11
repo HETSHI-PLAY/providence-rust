@@ -12,6 +12,17 @@ Implementasi ulang **Providence AI Triage** menggunakan framework resmi [Laravel
 - **Case Handoff & Audit History**: Promote ke Diptera IRIS dengan chunking payload (`MAX_ALERTS_PER_CASE`), token handoff cross-origin 192-bit (TTL 15 menit), dan fetch ulang detail dokumen Wazuh.
 - **Autentikasi & RBAC Node-Compatible**: Hash `scrypt$<32-hex>$<128-hex>` identik dengan Node.js `crypto.scryptSync`, session cookie `providence_session`, rate limit login, serta backend PostgreSQL maupun in-memory.
 
+## Instalasi Cepat (`install.sh`)
+
+Untuk setup otomatis pada mesin baru (mengisi `.env`, `APP_KEY`, hash password admin, dan memilih mode Docker atau Native Rust):
+
+```bash
+chmod +x install.sh
+./install.sh          # Menu interaktif (Docker atau Native Rust)
+./install.sh --docker # Langsung build & jalankan via Docker (tidak perlu Rust di host)
+./install.sh --native # Install/update toolchain Rust resmi (rustup >= 1.99) & build release
+```
+
 ## Menjalankan Lokal
 
 ```bash
