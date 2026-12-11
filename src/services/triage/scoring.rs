@@ -425,6 +425,14 @@ pub fn build_direct_select_group(
         pre_score_route: Some(decision.route.as_str().to_owned()),
         score_signals: decision.signals.clone(),
         rules_version: Some(rules_version.to_owned()),
+        lane: None,
+        lane_group_key: None,
+        rule_counts: BTreeMap::new(),
+        unique_values: Vec::new(),
+        dpkg_same_hour: Vec::new(),
+        ip_also_in_lane4: false,
+        misp_match: false,
+        misp_details: Vec::new(),
         alerts: cand.alerts.clone(),
     };
     recompute_group_metadata(&mut group);

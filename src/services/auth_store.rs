@@ -136,6 +136,7 @@ enum AuthBackend {
 pub struct AuthStore {
     pub auth_enabled: bool,
     pub cookie_secure: bool,
+    pub cookie_secure_auto: bool,
     backend: AuthBackend,
     max_age_sec: u64,
     admin_username: String,
@@ -361,6 +362,7 @@ impl AuthStore {
         Self {
             auth_enabled: cfg.auth_enabled,
             cookie_secure: cfg.cookie_secure,
+            cookie_secure_auto: cfg.cookie_secure_auto,
             backend: AuthBackend::Memory(Arc::new(RwLock::new(MemoryAuthDb::default()))),
             max_age_sec: ttl_hours * 3600,
             admin_username: cfg.admin_username.clone(),
@@ -420,6 +422,7 @@ impl AuthStore {
         Ok(Self {
             auth_enabled: cfg.auth_enabled,
             cookie_secure: cfg.cookie_secure,
+            cookie_secure_auto: cfg.cookie_secure_auto,
             backend: AuthBackend::Postgres(pool),
             max_age_sec: ttl_hours * 3600,
             admin_username: cfg.admin_username.clone(),
@@ -428,6 +431,14 @@ impl AuthStore {
             admin_password_hash: cfg.admin_password_hash.clone(),
             failed_attempts: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub fn effective_cookie_secure(&self, is_https: bool) -> bool {
+        if self.cookie_secure_auto {
+            is_https
+        } else {
+            self.cookie_secure
+        }
     }
 
     fn rate_limit_key(client_ip: &str, username: &str) -> String {

@@ -80,6 +80,8 @@ pub fn routes(route: &mut Router) {
         route.get("/triage/groups/{id}", triage_groups::show);
         route.get("/triage/prescoring/dropped", triage_groups::pre_dropped_detail);
         route.get("/triage/prescoring/dedup", triage_groups::embedding_dedup_detail);
+        route.get("/triage/lanes/diverted", triage_groups::diverted_group_detail);
+        route.get("/triage/lanes/export", triage_groups::export_diverted_groups);
         route.post("/triage/merge", triage_groups::merge);
         route.post("/triage/split", triage_groups::split);
         route.post("/triage/remove-alerts", triage_groups::remove_alerts);

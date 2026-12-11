@@ -74,6 +74,7 @@
 
   const VIEW_PATH_MAP = {
     triage: '/triage',
+    'triage-monitor': '/monitor',
     'triage-24h': '/batch-24h',
     'live-feed': '/live',
     'triage-history': '/history',
@@ -143,11 +144,38 @@
     return json;
   }
 
+  function resolveDynamicUrl(rawUrl) {
+    let str = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!str) return '';
+    const currentHost = window.location.hostname || 'localhost';
+    const currentProto = window.location.protocol || 'http:';
+    if (str.startsWith(':')) {
+      return `${currentProto}//${currentHost}${str}`;
+    }
+    if (/\{host\}/i.test(str)) {
+      str = str.replace(/\{host\}/gi, currentHost);
+    }
+    try {
+      const u = new URL(str);
+      const isRemoteClient =
+        currentHost !== 'localhost' &&
+        currentHost !== '127.0.0.1' &&
+        currentHost !== '::1' &&
+        currentHost !== '[::1]';
+      if (isRemoteClient && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) {
+        u.hostname = currentHost;
+        return u.toString().replace(/\/+$/, '');
+      }
+    } catch {}
+    return str.replace(/\/+$/, '');
+  }
+
   function updateDipteraLink() {
     const link = $('#link-open-diptera');
     if (!link) return;
-    if (state.dipteraUrl) {
-      link.href = state.dipteraUrl;
+    const resolved = resolveDynamicUrl(state.dipteraUrl);
+    if (resolved) {
+      link.href = resolved;
       link.hidden = false;
     } else {
       link.href = '#';
@@ -569,6 +597,7 @@
     const heading = $('#view-heading');
     if (!heading) return;
     if (state.view === 'triage') heading.textContent = 'AI Triage Queue';
+    else if (state.view === 'triage-monitor') heading.textContent = 'Monitor AI & Distribusi';
     else if (state.view === 'triage-24h') heading.textContent = 'Tarik Alert 24 Jam Terakhir';
     else if (state.view === 'live-feed') heading.textContent = 'Live Feed Wazuh';
     else if (state.view === 'triage-history') heading.textContent = 'Audit Case Triage';
@@ -581,7 +610,7 @@
   }
 
   function switchView(view, opts = {}) {
-    const allowed = ['triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-prescoring', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
+    const allowed = ['triage', 'triage-monitor', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-prescoring', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
     state.view = allowed.includes(view) ? view : 'triage';
 
     const targetPath = VIEW_PATH_MAP[state.view];
@@ -598,6 +627,7 @@
     }
 
     const isTriage = state.view === 'triage';
+    const isTrgMonitor = state.view === 'triage-monitor';
     const isTriage24h = state.view === 'triage-24h';
     const isLive = state.view === 'live-feed';
     const isTrgHist = state.view === 'triage-history';
@@ -609,6 +639,7 @@
     const isSettings = state.view === 'settings';
 
     if ($('#view-triage')) $('#view-triage').hidden = !isTriage;
+    if ($('#view-triage-monitor')) $('#view-triage-monitor').hidden = !isTrgMonitor;
     if ($('#view-triage-24h')) $('#view-triage-24h').hidden = !isTriage24h;
     if ($('#view-live-feed')) $('#view-live-feed').hidden = !isLive;
     if ($('#view-triage-history')) $('#view-triage-history').hidden = !isTrgHist;
@@ -620,6 +651,7 @@
     if ($('#view-settings')) $('#view-settings').hidden = !isSettings;
 
     syncSidebarItemState($('#tab-triage'), isTriage);
+    syncSidebarItemState($('#tab-triage-monitor'), isTrgMonitor);
     syncSidebarItemState($('#tab-triage-24h'), isTriage24h);
     syncSidebarItemState($('#tab-live-feed'), isLive);
     syncSidebarItemState($('#tab-triage-history'), isTrgHist);
@@ -795,11 +827,12 @@
   function openDipteraHandoff({ tenant, chunks, incidentTitle, workspace, handoffToken, ipIntelSummary } = {}) {
     const listChunks = Array.isArray(chunks) ? chunks : [];
     const targetWs = workspace === 'soc' ? 'soc' : (workspace === 'asoc' ? 'asoc' : state.defaultWorkspace);
-    const pubBase = String(CONFIG.publicUrl || window.location.origin).trim().replace(/\/+$/, '');
+    const pubBase = resolveDynamicUrl(CONFIG.publicUrl || window.location.origin) || window.location.origin;
     const handoffEndpoint = handoffToken ? (pubBase + '/api/triage/handoff/' + encodeURIComponent(handoffToken)) : '';
+    const resolvedDipteraBase = resolveDynamicUrl(state.dipteraUrl);
     let dipteraTargetUrl = '';
-    if (state.dipteraUrl && handoffEndpoint) {
-      dipteraTargetUrl = state.dipteraUrl + '/?providenceHandoff=' + encodeURIComponent(handoffEndpoint);
+    if (resolvedDipteraBase && handoffEndpoint) {
+      dipteraTargetUrl = resolvedDipteraBase + '/?providenceHandoff=' + encodeURIComponent(handoffEndpoint);
       try {
         window.open(dipteraTargetUrl, '_blank', 'noopener');
       } catch {}

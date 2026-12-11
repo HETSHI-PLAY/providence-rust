@@ -15,6 +15,9 @@ pub const MAX_PRE_DROPPED_ENTRIES: usize = 200;
 pub const MAX_PRE_DROPPED_SAMPLE_ALERTS: usize = 25;
 pub const MAX_DEDUP_ENTRIES: usize = 200;
 pub const MAX_DEDUP_SAMPLE_ALERTS: usize = 25;
+pub const MAX_DIVERTED_ENTRIES: usize = 500;
+pub const MAX_DIVERTED_SAMPLE_ALERTS: usize = 25;
+pub const MAX_LANE_DAILY_DAYS: usize = 90;
 
 pub const VALID_VERDICTS: &[&str] = &["TRUE_POSITIVE", "NEEDS_REVIEW", "FALSE_POSITIVE"];
 
@@ -943,6 +946,136 @@ impl IpIntelSummary {
     }
 }
 
+fn default_server_config_pre_scoring() -> PreScoringConfig {
+    PreScoringConfig::default()
+}
+
+fn default_lane_divert_vuln() -> Vec<String> {
+    [
+        "23504", "23505", "19004", "19005", "19007", "19011", "19014", "81501", "81502", "81503",
+        "81504", "81505", "81506", "81507", "81508", "81509", "81530", "81531", "81543", "81544",
+        "81552", "81563", "81564", "87418", "87419", "87424", "87425", "87426", "87427",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_lane_divert_health() -> Vec<String> {
+    [
+        "202", "203", "213", "216", "218", "220", "222", "231", "232", "235", "236", "239", "240",
+        "560", "531", "1007", "5134", "5135", "5137", "5138", "5139", "5141", "30104", "30304",
+        "30120", "30119", "403", "404", "405", "423", "424",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_lane2_web_volume() -> Vec<String> {
+    [
+        "30411", "31151", "31533", "31163", "31162", "30116", "30117", "30202", "30316", "30317",
+        "31161", "31320", "31333", "31335", "9505",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_lane3_host_context() -> Vec<String> {
+    [
+        "550", "553", "592", "510", "2902", "2903", "2904", "517", "533", "555", "580", "581",
+        "593", "2833", "5104", "5113", "5132", "5133", "5901", "5902", "5904", "7101", "80710",
+        "80711", "80712", "80713", "80714", "80715", "80716", "80717", "80721", "80731", "80732",
+        "80793", "80794",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_lane_dpkg_rules() -> Vec<String> {
+    ["2902", "2903", "2904"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+fn default_lane4_attack() -> Vec<String> {
+    [
+        "31510", "31103", "100023", "31153", "31152", "31154", "9510", "9551", "30109", "30310",
+        "31316", "100011", "100013", "100029", "100034", "100040", "100041", "513", "518", "521",
+        "408", "411", "412", "417", "425", "427", "428",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_lane_official_noise() -> Vec<String> {
+    ["100024", "2902", "2903", "2904"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+fn default_lane_always_report() -> Vec<String> {
+    [
+        "513", "518", "521", "100023", "99902", "99904", "99905", "99907", "99908", "99911",
+        "99914", "99915", "99916", "99917", "99918", "99919",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+fn default_tz_offset_minutes() -> i32 {
+    420
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneRoutingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_lane_divert_vuln")]
+    pub divert_vuln_rule_ids: Vec<String>,
+    #[serde(default = "default_lane_divert_health")]
+    pub divert_agent_health_rule_ids: Vec<String>,
+    #[serde(default = "default_lane2_web_volume")]
+    pub lane2_web_volume_rule_ids: Vec<String>,
+    #[serde(default = "default_lane3_host_context")]
+    pub lane3_host_context_rule_ids: Vec<String>,
+    #[serde(default = "default_lane_dpkg_rules")]
+    pub dpkg_rule_ids: Vec<String>,
+    #[serde(default = "default_lane4_attack")]
+    pub lane4_attack_rule_ids: Vec<String>,
+    #[serde(default = "default_lane_official_noise")]
+    pub official_noise_rule_ids: Vec<String>,
+    #[serde(default = "default_lane_always_report")]
+    pub always_report_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub approved_by: String,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub neuropetra_auto_pass: bool,
+    #[serde(default = "default_tz_offset_minutes")]
+    pub tz_offset_minutes: i32,
+}
+
+impl Default for LaneRoutingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            divert_vuln_rule_ids: default_lane_divert_vuln(),
+            divert_agent_health_rule_ids: default_lane_divert_health(),
+            lane2_web_volume_rule_ids: default_lane2_web_volume(),
+            lane3_host_context_rule_ids: default_lane3_host_context(),
+            dpkg_rule_ids: default_lane_dpkg_rules(),
+            lane4_attack_rule_ids: default_lane4_attack(),
+            official_noise_rule_ids: default_lane_official_noise(),
+            always_report_rule_ids: default_lane_always_report(),
+            approved_by: String::new(),
+            approved_at: None,
+            neuropetra_auto_pass: true,
+            tz_offset_minutes: default_tz_offset_minutes(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
@@ -960,8 +1093,10 @@ pub struct ServerConfig {
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub ip_intel: IpIntelConfig,
-    #[serde(default)]
+    #[serde(default = "default_server_config_pre_scoring")]
     pub pre_scoring: PreScoringConfig,
+    #[serde(default)]
+    pub lane_routing: LaneRoutingConfig,
     #[serde(default = "default_exclusion_rules")]
     pub exclusion_rules: Vec<ExclusionRule>,
     #[serde(default)]
@@ -979,6 +1114,10 @@ pub struct ClientServerConfig {
     pub ollama: OllamaConfig,
     pub ip_intel: ClientIpIntelConfig,
     pub pre_scoring: ClientPreScoringConfig,
+    #[serde(default)]
+    pub lane_routing: LaneRoutingConfig,
+    #[serde(default)]
+    pub lane_routing_defaults: LaneRoutingConfig,
     pub exclusion_rules: Vec<ExclusionRule>,
     pub updated_at: Option<String>,
 }
@@ -994,6 +1133,8 @@ impl From<&ServerConfig> for ClientServerConfig {
             ollama: c.ollama.clone(),
             ip_intel: ClientIpIntelConfig::from(&c.ip_intel),
             pre_scoring: ClientPreScoringConfig::from(&c.pre_scoring),
+            lane_routing: c.lane_routing.clone(),
+            lane_routing_defaults: LaneRoutingConfig::default(),
             exclusion_rules: c.exclusion_rules.clone(),
             updated_at: c.updated_at.clone(),
         }
@@ -1055,6 +1196,22 @@ pub struct TriageGroup {
     pub score_signals: Vec<ScoreSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dpkg_same_hour: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ip_also_in_lane4: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub misp_match: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub misp_details: Vec<String>,
     #[serde(default)]
     pub alerts: Vec<AlertWrapper>,
 }
@@ -1092,6 +1249,8 @@ pub struct WorkerStatus {
     #[serde(default)]
     pub fetched_count: usize,
     #[serde(default)]
+    pub skipped_seen_count: usize,
+    #[serde(default)]
     pub excluded_count: usize,
     #[serde(default)]
     pub candidate_count: usize,
@@ -1121,6 +1280,20 @@ pub struct WorkerStatus {
     pub pre_dropped_count: usize,
     #[serde(default)]
     pub embedding_dedup_saved: usize,
+    #[serde(default)]
+    pub diverted_a_count: usize,
+    #[serde(default)]
+    pub diverted_b_count: usize,
+    #[serde(default)]
+    pub lane_1_count: usize,
+    #[serde(default)]
+    pub lane_2_count: usize,
+    #[serde(default)]
+    pub lane_3_count: usize,
+    #[serde(default)]
+    pub lane_4_count: usize,
+    #[serde(default)]
+    pub lane_groups_count: usize,
     #[serde(default)]
     pub next_poll_at: Option<String>,
 }
@@ -1139,6 +1312,8 @@ pub struct WorkerStatusSnapshot {
     pub ai_model: String,
     pub active_tenant: String,
     pub fetched_count: usize,
+    #[serde(default)]
+    pub skipped_seen_count: usize,
     pub excluded_count: usize,
     pub candidate_count: usize,
     pub analyzed_count: usize,
@@ -1154,6 +1329,22 @@ pub struct WorkerStatusSnapshot {
     pub pre_direct_count: usize,
     pub pre_dropped_count: usize,
     pub embedding_dedup_saved: usize,
+    #[serde(default)]
+    pub lane_routing_active: bool,
+    #[serde(default)]
+    pub diverted_a_count: usize,
+    #[serde(default)]
+    pub diverted_b_count: usize,
+    #[serde(default)]
+    pub lane_1_count: usize,
+    #[serde(default)]
+    pub lane_2_count: usize,
+    #[serde(default)]
+    pub lane_3_count: usize,
+    #[serde(default)]
+    pub lane_4_count: usize,
+    #[serde(default)]
+    pub lane_groups_count: usize,
     pub next_poll_at: Option<String>,
     pub worker_enabled: bool,
     pub ai_enabled: bool,
@@ -1231,6 +1422,57 @@ pub struct EmbeddingDedupDetailResponse {
     pub alerts: Vec<AlertWrapper>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DivertedGroupEntry {
+    pub key: String,
+    pub lane: String,
+    pub tenant: String,
+    pub agent: String,
+    pub bucket_label: String,
+    #[serde(default)]
+    pub rule_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub rule_descriptions: Vec<String>,
+    pub alert_count: usize,
+    #[serde(default)]
+    pub max_rule_level: i64,
+    #[serde(default)]
+    pub first_seen: Option<String>,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub unique_values: Vec<String>,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_alerts: Vec<AlertWrapper>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DivertedGroupDetailResponse {
+    pub ok: bool,
+    pub entry: DivertedGroupEntry,
+    pub alerts: Vec<AlertWrapper>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LaneDailyStat {
+    pub date: String,
+    #[serde(default)]
+    pub alerts_by_lane: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub groups_by_lane: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub noise_filtered_alerts: usize,
+    #[serde(default)]
+    pub auto_passed_groups: usize,
+    #[serde(default)]
+    pub llm_evaluated_groups: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TriageState {
@@ -1252,6 +1494,16 @@ pub struct TriageState {
     pub pre_dropped_summary: BTreeMap<String, PreDroppedEntry>,
     #[serde(default)]
     pub embedding_dedup_summary: BTreeMap<String, EmbeddingDedupEntry>,
+    #[serde(default)]
+    pub diverted_vuln_groups: BTreeMap<String, DivertedGroupEntry>,
+    #[serde(default)]
+    pub diverted_agent_health_groups: BTreeMap<String, DivertedGroupEntry>,
+    #[serde(default)]
+    pub lane_daily_stats: BTreeMap<String, LaneDailyStat>,
+    #[serde(default)]
+    pub lane4_ip_seen_24h: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub host_dpkg_hourly: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub rule_agent_daily_counts: BTreeMap<String, BTreeMap<String, usize>>,
     #[serde(default)]
@@ -1523,6 +1775,14 @@ pub struct TriageStatsResponse {
     pub pre_dropped_entries: Vec<PreDroppedEntry>,
     #[serde(default)]
     pub embedding_dedup_entries: Vec<EmbeddingDedupEntry>,
+    #[serde(default)]
+    pub lane_routing_enabled: bool,
+    #[serde(default)]
+    pub diverted_vuln_groups: Vec<DivertedGroupEntry>,
+    #[serde(default)]
+    pub diverted_agent_health_groups: Vec<DivertedGroupEntry>,
+    #[serde(default)]
+    pub lane_daily_stats: Vec<LaneDailyStat>,
     pub worker_enabled: bool,
     pub ai_enabled: bool,
     pub worker_status: WorkerStatusSnapshot,
@@ -1608,6 +1868,14 @@ pub struct CandidateBucket {
     pub pre_score: Option<i32>,
     pub pre_score_route: Option<String>,
     pub score_signals: Vec<ScoreSignal>,
+    pub lane: Option<String>,
+    pub lane_group_key: Option<String>,
+    pub rule_counts: BTreeMap<String, usize>,
+    pub unique_values: Vec<String>,
+    pub dpkg_same_hour: Vec<String>,
+    pub ip_also_in_lane4: bool,
+    pub misp_match: bool,
+    pub misp_details: Vec<String>,
     pub agent_keys: std::collections::HashSet<String>,
     pub ip_keys: std::collections::HashSet<String>,
     pub sample_keys: std::collections::HashSet<String>,

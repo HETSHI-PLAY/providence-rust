@@ -12,9 +12,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet"
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261208h" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261208h" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261208h" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261209b" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261209f" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261209b" />
 </head>
 
 <body>
@@ -139,6 +139,17 @@
               <span>AI Triage</span>
             </span>
             <span class="tab-count" id="tab-triage-count">0</span>
+          </button>
+          <button class="sidebar-item" id="tab-triage-monitor" type="button"
+            title="Pantau Triage Distribution dan Ollama Micro-Batch Health secara live">
+            <span class="sidebar-item-main">
+              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 3v9l6 3" />
+              </svg>
+              <span>Monitor AI</span>
+            </span>
           </button>
           <button class="sidebar-item" id="tab-live-feed" type="button"
             title="Pantau aliran alert mentah Wazuh secara real-time">
@@ -326,6 +337,10 @@
                 (Neuropetra)</button>
               <button class="ws-tab-btn" id="set-mode-prescoring" type="button"
                 aria-pressed="false">Pre-Scoring</button>
+              <button class="ws-tab-btn" id="set-mode-lanes" type="button" aria-pressed="false">Routing Jalur &amp;
+                Agregasi</button>
+              <button class="ws-tab-btn" id="set-mode-misp" type="button" aria-pressed="false">Threat Intel (MISP)</button>
+              <button class="ws-tab-btn" id="set-mode-dedup" type="button" aria-pressed="false">Deduplikasi Semantik</button>
             </div>
             <div class="settings-top-actions">
               <span id="settings-dirty-pill" class="sync-pill idle" hidden>Perubahan belum disimpan</span>
@@ -556,10 +571,10 @@
             <div class="settings-grid">
               <label class="field">
                 <span class="field-label">Diptera Base URL (Opsional)</span>
-                <input type="text" id="trg-diptera-url" placeholder="Contoh: http://10.20.100.117:8787"
+                <input type="text" id="trg-diptera-url" placeholder="Contoh: http://{host}:8787 atau http://192.0.2.10:8787"
                   spellcheck="false" />
-                <span class="field-hint">Dipakai saat klik “Buat Case” untuk langsung membuka Diptera dan mengisi
-                  form.</span>
+                <span class="field-hint">Dipakai saat klik “Buat Case” untuk membuka Diptera. Gunakan <code>{host}</code>
+                  agar otomatis mengikuti IP server saat IP DHCP berubah.</span>
               </label>
 
               <label class="field">
@@ -622,7 +637,7 @@
               <div id="trg-ipintel-sidecar-fields" class="settings-grid field-full">
                 <label class="field field-full">
                   <span class="field-label">URL Neuropetra Sidecar HTTP</span>
-                  <input type="text" id="trg-ipintel-sidecar-url" placeholder="http://10.20.100.117:8899"
+                  <input type="text" id="trg-ipintel-sidecar-url" placeholder="http://127.0.0.1:8899 atau http://host.docker.internal:8899"
                     spellcheck="false" />
                   <span class="field-hint">Endpoint lokal <code class="mono">/ip-intel?ips=...</code> untuk lookup IP
                     batch murni dari cache Neuropetra tanpa egress eksternal.</span>
@@ -808,7 +823,95 @@
                   </label>
                 </div>
               </section>
+            </div>
 
+            <div class="settings-actions">
+              <button class="btn primary" id="btn-save-ps-cfg" type="button">Simpan Pre-Scoring</button>
+            </div>
+          </div>
+
+          <div class="settings" id="settings-lanes-panel" hidden>
+            <div class="ps-stack">
+              <section class="ps-section-card" aria-labelledby="ps-card-lanes-title">
+                <div class="ps-section-head">
+                  <div>
+                    <h3 id="ps-card-lanes-title" class="ps-section-title">Routing Jalur &amp; Agregasi (Jalur 1–4 &amp; Dialihkan A/B)</h3>
+                    <p class="ps-section-desc">Pisahkan alert level &gt;= 7 ke jalur tetap (Dialihkan A/B dan Jalur 1–4) dengan korelasi lintas jalur serta paket <code class="mono">dpkg</code> per jam host. Filter noise hanya berlaku untuk level medium.</p>
+                  </div>
+                  <label class="ps-toggle" for="trg-lr-enabled">
+                    <input type="checkbox" id="trg-lr-enabled" />
+                    <span class="ps-toggle-track" aria-hidden="true"><span class="ps-toggle-thumb"></span></span>
+                    <span class="ps-toggle-text">Aktifkan Routing Jalur</span>
+                  </label>
+                </div>
+
+                <div class="settings-grid">
+                  <div class="field field-full">
+                    <label class="check">
+                      <input type="checkbox" id="trg-lr-neuropetra-autopass" />
+                      <span>Anggap IP Intel Lokal (Neuropetra High Risk / &gt;= ambang) setara MISP untuk Lolos Otomatis tanpa LLM</span>
+                    </label>
+                  </div>
+
+                  <label class="field">
+                    <span class="field-label">Dialihkan A — Vulnerability (per agent/hari)</span>
+                    <textarea id="trg-lr-divert-a" rows="2" placeholder="23504, 23505" spellcheck="false"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Dialihkan B — Kesehatan Agent (per agent/jam)</span>
+                    <textarea id="trg-lr-divert-b" rows="2" placeholder="202, 203" spellcheck="false"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Jalur 2 — Medium Volume Web (srcip &times; agent &times; 1 jam)</span>
+                    <textarea id="trg-lr-lane2" rows="2" placeholder="30411, 31151, 31533, 31163, 31162" spellcheck="false"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Jalur 3 — Medium Konteks Host (agent &times; 1 jam)</span>
+                    <textarea id="trg-lr-lane3" rows="2" placeholder="550, 553, 592, 510, 2902, 2904" spellcheck="false"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Rule Paket dpkg (Korelasi Jalur 3 jam yang sama)</span>
+                    <input type="text" id="trg-lr-dpkg" placeholder="2902, 2903, 2904" spellcheck="false" />
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Jalur 4 — Medium Sinyal Serangan (+ medium lainnya)</span>
+                    <textarea id="trg-lr-lane4" rows="2" placeholder="31510, 31103, 100023, 31153, 31152" spellcheck="false"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Daftar Noise Resmi (Hanya Medium — High/Critical tidak pernah difilter)</span>
+                    <textarea id="trg-lr-official-noise" rows="2" spellcheck="false" placeholder="31533, 2902, 2904"></textarea>
+                  </label>
+
+                  <label class="field">
+                    <span class="field-label">Daftar Wajib Dilaporkan (Medium Lolos Otomatis tanpa LLM)</span>
+                    <textarea id="trg-lr-always-report" rows="2" spellcheck="false" placeholder="100023, 31106"></textarea>
+                  </label>
+
+                  <label class="field field-full">
+                    <span class="field-label">Persetujuan Approver (Daftar Noise &amp; Wajib Dilaporkan)</span>
+                    <div class="settings-inline">
+                      <input type="text" id="trg-lr-approved-by" placeholder="Nama / inisial approver SOC" spellcheck="false" />
+                      <span id="trg-lr-approved-at" class="field-hint mono">Belum disetujui</span>
+                    </div>
+                  </label>
+                </div>
+              </section>
+            </div>
+
+            <div class="settings-actions">
+              <button class="btn ghost" id="btn-reset-lanes-defaults" type="button">Muat Default Rekomendasi</button>
+              <button class="btn primary" id="btn-save-lanes-cfg" type="button">Simpan Routing Jalur</button>
+            </div>
+          </div>
+
+          <div class="settings" id="settings-misp-panel" hidden>
+            <div class="ps-stack">
               <section class="ps-section-card" aria-labelledby="ps-card-misp-title">
                 <div class="ps-section-head">
                   <div>
@@ -853,7 +956,15 @@
                   </div>
                 </div>
               </section>
+            </div>
 
+            <div class="settings-actions">
+              <button class="btn primary" id="btn-save-misp-cfg" type="button">Simpan Threat Intel (MISP)</button>
+            </div>
+          </div>
+
+          <div class="settings" id="settings-dedup-panel" hidden>
+            <div class="ps-stack">
               <section class="ps-section-card" aria-labelledby="ps-card-emb-title">
                 <div class="ps-section-head">
                   <div>
@@ -883,7 +994,7 @@
             </div>
 
             <div class="settings-actions">
-              <button class="btn primary" id="btn-save-ps-cfg" type="button">Simpan Pre-Scoring</button>
+              <button class="btn primary" id="btn-save-dedup-cfg" type="button">Simpan Deduplikasi Semantik</button>
             </div>
           </div>
         </section>
@@ -947,9 +1058,7 @@
                 <span class="sync-pill offline" id="trg-ai-pill">AI Standby</span>
                 <span class="spacer"></span>
                 <select id="trg-poll-range" class="triage-range-select" aria-label="Rentang waktu tarik manual">
-                  <option value="15m">15 Menit Terakhir</option>
                   <option value="1h" selected>1 Jam Terakhir</option>
-                  <option value="6h">6 Jam Terakhir</option>
                   <option value="watermark">Sejak Watermark</option>
                   <option value="custom">Rentang Kustom…</option>
                 </select>
@@ -1018,14 +1127,35 @@
               </div>
 
               <div id="trg-custom-range-bar" class="triage-custom-range-bar" hidden>
-                <label class="triage-range-field">
-                  <span class="field-label">Dari (WIB / Lokal)</span>
-                  <input type="datetime-local" id="trg-poll-from" />
-                </label>
-                <label class="triage-range-field">
-                  <span class="field-label">Sampai (WIB / Lokal)</span>
-                  <input type="datetime-local" id="trg-poll-to" />
-                </label>
+                <div class="triage-range-field">
+                  <div class="triage-range-head">
+                    <span class="field-label">Dari (WIB)</span>
+                    <button type="button" class="wib-quick-btn" data-wib-preset="start" data-wib-target="trg-poll-from">00:00</button>
+                  </div>
+                  <div class="wib-dt-picker" id="trg-poll-from-picker">
+                    <input type="date" id="trg-poll-from-date" class="wib-date-input" aria-label="Tanggal Dari AI Triage (WIB)" />
+                    <select id="trg-poll-from-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Dari AI Triage (WIB)"></select>
+                    <span class="wib-time-sep">:</span>
+                    <select id="trg-poll-from-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Dari AI Triage (WIB)"></select>
+                    <span class="wib-tz-badge">WIB</span>
+                  </div>
+                </div>
+                <div class="triage-range-field">
+                  <div class="triage-range-head">
+                    <span class="field-label">Sampai (WIB)</span>
+                    <div class="wib-quick-actions">
+                      <button type="button" class="wib-quick-btn" data-wib-preset="end" data-wib-target="trg-poll-to">23:59</button>
+                      <button type="button" class="wib-quick-btn wib-now-btn" id="btn-trg-poll-to-now" data-wib-now="trg-poll-to" aria-pressed="false">Now</button>
+                    </div>
+                  </div>
+                  <div class="wib-dt-picker" id="trg-poll-to-picker">
+                    <input type="date" id="trg-poll-to-date" class="wib-date-input" aria-label="Tanggal Sampai AI Triage (WIB)" />
+                    <select id="trg-poll-to-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Sampai AI Triage (WIB)"></select>
+                    <span class="wib-time-sep">:</span>
+                    <select id="trg-poll-to-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Sampai AI Triage (WIB)"></select>
+                    <span class="wib-tz-badge">WIB</span>
+                  </div>
+                </div>
               </div>
 
               <div class="approval-toolbar">
@@ -1045,6 +1175,16 @@
                   <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
                     Semua <span class="tab-count" id="trg-count-all">0</span>
                   </button>
+                </div>
+
+                <div class="triage-lane-filter-wrap">
+                  <select id="trg-lane-filter" class="triage-lane-select" aria-label="Filter berdasarkan jalur">
+                    <option value="">Semua Jalur</option>
+                    <option value="lane_1">Jalur 1 · High/Crit</option>
+                    <option value="lane_2">Jalur 2 · Web Vol</option>
+                    <option value="lane_3">Jalur 3 · Host</option>
+                    <option value="lane_4">Jalur 4 · Serangan</option>
+                  </select>
                 </div>
 
                 <div class="approval-filters">
@@ -1101,44 +1241,56 @@
                 </div>
               </div>
             </div>
+          </div>
+        </section>
 
-            <aside class="triage-analytics-rail" aria-label="Analitik Triage dan Status Worker">
-              <section class="pixel-widget" id="widget-triage-donut">
-                <div class="pixel-widget-head">
-                  <h3 class="pixel-widget-title">Triage Distribution</h3>
-                  <span class="chip">Live</span>
-                </div>
-                <div class="donut-layout">
-                  <div class="donut-svg-wrap">
-                    <svg id="trg-donut-svg" viewBox="0 0 120 120" class="donut-svg" aria-hidden="true"></svg>
-                    <div class="donut-center">
-                      <strong id="trg-donut-total">0</strong>
-                      <span>Grup</span>
-                    </div>
-                  </div>
-                  <div class="donut-legend" id="trg-donut-legend"></div>
-                </div>
-              </section>
+        <!-- VIEW 1B: Monitor AI (Triage Distribution & Ollama Micro-Batch Health) -->
+        <section id="view-triage-monitor" class="triage-view" role="tabpanel" aria-labelledby="tab-triage-monitor" hidden>
+          <div class="triage-status-bar">
+            <div class="section-head-copy">
+              <h2 class="section-title">Monitor AI &amp; Distribusi</h2>
+              <p class="section-desc">Ringkasan distribusi verdict antrean dan kesehatan micro-batch Ollama secara live.</p>
+            </div>
+            <span class="spacer"></span>
+            <button type="button" class="btn ghost btn-sm" id="btn-monitor-refresh">Muat Ulang</button>
+          </div>
 
-              <section class="pixel-widget" id="widget-ollama-health">
-                <div class="pixel-widget-head">
-                  <h3 class="pixel-widget-title">Ollama Micro-Batch Health</h3>
-                  <span class="chip ai-indigo mono truncate" id="ohl-model">—</span>
-                </div>
-                <div class="ollama-meta-grid">
-                  <div class="ollama-meta-cell">
-                    <span>Status Engine</span>
-                    <strong id="ohl-status">Standby</strong>
+          <div class="triage-monitor-grid">
+            <section class="pixel-widget" id="widget-triage-donut">
+              <div class="pixel-widget-head">
+                <h3 class="pixel-widget-title">Triage Distribution</h3>
+                <span class="chip">Live</span>
+              </div>
+              <div class="donut-layout">
+                <div class="donut-svg-wrap">
+                  <svg id="trg-donut-svg" viewBox="0 0 120 120" class="donut-svg" aria-hidden="true"></svg>
+                  <div class="donut-center">
+                    <strong id="trg-donut-total">0</strong>
+                    <span>Grup</span>
                   </div>
-                  <div class="ollama-meta-cell">
-                    <span>Durasi Siklus</span>
-                    <strong class="mono" id="ohl-latency">—</strong>
-                  </div>
                 </div>
-                <div class="ollama-bars" id="ohl-bars"></div>
-                <div class="field-hint mono" id="ohl-batch-meta">Siap · belum ada batch</div>
-              </section>
-            </aside>
+                <div class="donut-legend" id="trg-donut-legend"></div>
+              </div>
+            </section>
+
+            <section class="pixel-widget" id="widget-ollama-health">
+              <div class="pixel-widget-head">
+                <h3 class="pixel-widget-title">Ollama Micro-Batch Health</h3>
+                <span class="chip ai-indigo mono truncate" id="ohl-model">—</span>
+              </div>
+              <div class="ollama-meta-grid">
+                <div class="ollama-meta-cell">
+                  <span>Status Engine</span>
+                  <strong id="ohl-status">Standby</strong>
+                </div>
+                <div class="ollama-meta-cell">
+                  <span>Durasi Siklus</span>
+                  <strong class="mono" id="ohl-latency">—</strong>
+                </div>
+              </div>
+              <div class="ollama-bars" id="ohl-bars"></div>
+              <div class="field-hint mono" id="ohl-batch-meta">Siap · belum ada batch</div>
+            </section>
           </div>
         </section>
 
@@ -1155,7 +1307,6 @@
             <select id="b24-range" class="triage-range-select" aria-label="Rentang waktu tarik batch">
               <option value="24h" selected>24 Jam Terakhir</option>
               <option value="12h">12 Jam Terakhir</option>
-              <option value="6h">6 Jam Terakhir</option>
               <option value="7d">7 Hari Terakhir</option>
               <option value="custom">Rentang Kustom…</option>
             </select>
@@ -1182,14 +1333,35 @@
           </div>
 
           <div id="b24-custom-range-bar" class="triage-custom-range-bar" hidden>
-            <label class="triage-range-field">
-              <span class="field-label">Dari (WIB / Lokal)</span>
-              <input type="datetime-local" id="b24-from" />
-            </label>
-            <label class="triage-range-field">
-              <span class="field-label">Sampai (WIB / Lokal)</span>
-              <input type="datetime-local" id="b24-to" />
-            </label>
+            <div class="triage-range-field">
+              <div class="triage-range-head">
+                <span class="field-label">Dari (WIB)</span>
+                <button type="button" class="wib-quick-btn" data-wib-preset="start" data-wib-target="b24-from">00:00</button>
+              </div>
+              <div class="wib-dt-picker" id="b24-from-picker">
+                <input type="date" id="b24-from-date" class="wib-date-input" aria-label="Tanggal Dari Tarik 24 Jam (WIB)" />
+                <select id="b24-from-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Dari Tarik 24 Jam (WIB)"></select>
+                <span class="wib-time-sep">:</span>
+                <select id="b24-from-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Dari Tarik 24 Jam (WIB)"></select>
+                <span class="wib-tz-badge">WIB</span>
+              </div>
+            </div>
+            <div class="triage-range-field">
+              <div class="triage-range-head">
+                <span class="field-label">Sampai (WIB)</span>
+                <div class="wib-quick-actions">
+                  <button type="button" class="wib-quick-btn" data-wib-preset="end" data-wib-target="b24-to">23:59</button>
+                  <button type="button" class="wib-quick-btn wib-now-btn" id="btn-b24-to-now" data-wib-now="b24-to" aria-pressed="false">Now</button>
+                </div>
+              </div>
+              <div class="wib-dt-picker" id="b24-to-picker">
+                <input type="date" id="b24-to-date" class="wib-date-input" aria-label="Tanggal Sampai Tarik 24 Jam (WIB)" />
+                <select id="b24-to-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Sampai Tarik 24 Jam (WIB)"></select>
+                <span class="wib-time-sep">:</span>
+                <select id="b24-to-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Sampai Tarik 24 Jam (WIB)"></select>
+                <span class="wib-tz-badge">WIB</span>
+              </div>
+            </div>
           </div>
 
           <div id="b24-progress-box" class="triage-progress-box" hidden aria-live="polite">
@@ -1237,6 +1409,16 @@
               <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
                 Semua <span class="tab-count" id="b24-count-all">0</span>
               </button>
+            </div>
+
+            <div class="triage-lane-filter-wrap">
+              <select id="b24-lane-filter" class="triage-lane-select" aria-label="Filter jalur tarik 24 jam">
+                <option value="">Semua Jalur</option>
+                <option value="lane_1">Jalur 1 · High/Crit</option>
+                <option value="lane_2">Jalur 2 · Web Vol</option>
+                <option value="lane_3">Jalur 3 · Host</option>
+                <option value="lane_4">Jalur 4 · Serangan</option>
+              </select>
             </div>
 
             <div class="approval-filters">
@@ -1296,9 +1478,7 @@
             <span class="sync-pill" id="live-parity-pill">Belum dimuat</span>
             <select id="live-scope-select" class="triage-range-select" aria-label="Rentang waktu Live Feed">
               <option value="watermark">Sejak Watermark Triage</option>
-              <option value="15m">15 Menit Terakhir</option>
               <option value="1h">1 Jam Terakhir</option>
-              <option value="6h">6 Jam Terakhir</option>
               <option value="24h">1 Hari Terakhir</option>
               <option value="7d">1 Minggu Terakhir</option>
               <option value="custom">Rentang Kustom…</option>
@@ -1325,14 +1505,35 @@
           </div>
 
           <div id="live-custom-range-bar" class="triage-custom-range-bar" hidden>
-            <label class="triage-range-field">
-              <span class="field-label">Dari (WIB / Lokal)</span>
-              <input type="datetime-local" id="live-from" />
-            </label>
-            <label class="triage-range-field">
-              <span class="field-label">Sampai (WIB / Lokal)</span>
-              <input type="datetime-local" id="live-to" />
-            </label>
+            <div class="triage-range-field">
+              <div class="triage-range-head">
+                <span class="field-label">Dari (WIB)</span>
+                <button type="button" class="wib-quick-btn" data-wib-preset="start" data-wib-target="live-from">00:00</button>
+              </div>
+              <div class="wib-dt-picker" id="live-from-picker">
+                <input type="date" id="live-from-date" class="wib-date-input" aria-label="Tanggal Dari Live Wazuh (WIB)" />
+                <select id="live-from-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Dari Live Wazuh (WIB)"></select>
+                <span class="wib-time-sep">:</span>
+                <select id="live-from-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Dari Live Wazuh (WIB)"></select>
+                <span class="wib-tz-badge">WIB</span>
+              </div>
+            </div>
+            <div class="triage-range-field">
+              <div class="triage-range-head">
+                <span class="field-label">Sampai (WIB)</span>
+                <div class="wib-quick-actions">
+                  <button type="button" class="wib-quick-btn" data-wib-preset="end" data-wib-target="live-to">23:59</button>
+                  <button type="button" class="wib-quick-btn wib-now-btn" id="btn-live-to-now" data-wib-now="live-to" aria-pressed="false">Now</button>
+                </div>
+              </div>
+              <div class="wib-dt-picker" id="live-to-picker">
+                <input type="date" id="live-to-date" class="wib-date-input" aria-label="Tanggal Sampai Live Wazuh (WIB)" />
+                <select id="live-to-hour" class="wib-time-select mono" data-wib-kind="hour" aria-label="Jam Sampai Live Wazuh (WIB)"></select>
+                <span class="wib-time-sep">:</span>
+                <select id="live-to-min" class="wib-time-select mono" data-wib-kind="min" aria-label="Menit Sampai Live Wazuh (WIB)"></select>
+                <span class="wib-tz-badge">WIB</span>
+              </div>
+            </div>
             <label class="triage-range-field triage-range-field-sm">
               <span class="field-label">Maks Alert (0 = Semua)</span>
               <input type="number" id="live-size" min="0" value="500" placeholder="∞" />
@@ -1624,6 +1825,15 @@
               <button class="appr-status-btn ps-res-tab-btn" type="button" data-ps-tab="dedup" aria-pressed="false">
                 Dedup (bge-m3) <span class="tab-count" id="ps-tab-count-dedup">0</span>
               </button>
+              <button class="appr-status-btn ps-res-tab-btn" type="button" data-ps-tab="diverted_a" aria-pressed="false">
+                Dialihkan A (Vuln) <span class="tab-count" id="ps-tab-count-diva">0</span>
+              </button>
+              <button class="appr-status-btn ps-res-tab-btn" type="button" data-ps-tab="diverted_b" aria-pressed="false">
+                Dialihkan B (Agent) <span class="tab-count" id="ps-tab-count-divb">0</span>
+              </button>
+              <button class="appr-status-btn ps-res-tab-btn" type="button" data-ps-tab="lane_daily" aria-pressed="false">
+                Beban Jalur / Hari <span class="tab-count" id="ps-tab-count-daily">0</span>
+              </button>
             </div>
 
             <div class="approval-filters">
@@ -1746,6 +1956,88 @@
             </div>
             <div id="ps-dedup-empty" class="field-hint" hidden>Belum ada kandidat yang digabung oleh deduplikasi
               embedding bge-m3.</div>
+          </div>
+
+          <div id="ps-panel-diva" class="triage-stats-panel" hidden>
+            <div class="stats-panel-head">
+              <div>
+                <h3>Dialihkan A — Vulnerability Detector (Per Agent / Hari)</h3>
+                <span class="field-hint">Tidak masuk antrean insiden AI; disiapkan untuk laporan vulnerability mingguan.</span>
+              </div>
+              <button type="button" class="btn ghost btn-sm" id="btn-ps-export-diva">Unduh JSON Laporan Mingguan</button>
+            </div>
+            <div class="wzh-discover-wrap">
+              <table class="wzh-discover-table">
+                <thead>
+                  <tr>
+                    <th>Tenant</th>
+                    <th>Agent</th>
+                    <th>Tanggal</th>
+                    <th>Rule &amp; Jumlah</th>
+                    <th>CVE / Paket</th>
+                    <th>Total Alert</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="ps-diva-tbody"></tbody>
+              </table>
+            </div>
+            <div id="ps-diva-empty" class="field-hint" hidden>Belum ada grup vulnerability yang dialihkan (rule 23504 / 23505).</div>
+          </div>
+
+          <div id="ps-panel-divb" class="triage-stats-panel" hidden>
+            <div class="stats-panel-head">
+              <div>
+                <h3>Dialihkan B — Kesehatan Agent (Per Agent / Jam)</h3>
+                <span class="field-hint">Disiapkan untuk notifikasi ke admin infrastruktur / webhook n8n.</span>
+              </div>
+              <button type="button" class="btn ghost btn-sm" id="btn-ps-export-divb">Unduh JSON Notifikasi</button>
+            </div>
+            <div class="wzh-discover-wrap">
+              <table class="wzh-discover-table">
+                <thead>
+                  <tr>
+                    <th>Tenant</th>
+                    <th>Agent</th>
+                    <th>Jam</th>
+                    <th>Rule &amp; Deskripsi</th>
+                    <th>Total Alert</th>
+                    <th>Terakhir</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="ps-divb-tbody"></tbody>
+              </table>
+            </div>
+            <div id="ps-divb-empty" class="field-hint" hidden>Belum ada grup kesehatan agent yang dialihkan (rule 202 / 203).</div>
+          </div>
+
+          <div id="ps-panel-daily" class="triage-stats-panel" hidden>
+            <div class="stats-panel-head">
+              <div>
+                <h3>Beban Kelompok &amp; Alert per Jalur / Hari</h3>
+                <span class="field-hint">Mengukur jumlah kelompok dan alert harian per jalur sebagai indikator beban GPU AI.</span>
+              </div>
+            </div>
+            <div class="wzh-discover-wrap">
+              <table class="wzh-discover-table">
+                <thead>
+                  <tr>
+                    <th>Tanggal</th>
+                    <th>Dialihkan A</th>
+                    <th>Dialihkan B</th>
+                    <th>Jalur 1</th>
+                    <th>Jalur 2</th>
+                    <th>Jalur 3</th>
+                    <th>Jalur 4</th>
+                    <th>Noise</th>
+                    <th>Otomatis / LLM</th>
+                  </tr>
+                </thead>
+                <tbody id="ps-daily-tbody"></tbody>
+              </table>
+            </div>
+            <div id="ps-daily-empty" class="field-hint" hidden>Belum ada catatan beban harian per jalur.</div>
           </div>
         </section>
 
@@ -2359,9 +2651,9 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261208h"></script>
-  <script src="/js/app.js?v=20261208h"></script>
-  <script src="/js/triage-ui.js?v=20261208h"></script>
+  <script src="/config.js?v=20261209b"></script>
+  <script src="/js/app.js?v=20261209d"></script>
+  <script src="/js/triage-ui.js?v=20261211a"></script>
 </body>
 
 </html>

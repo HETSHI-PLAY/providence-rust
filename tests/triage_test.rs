@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -78,12 +78,14 @@ enum OllamaBehavior {
     StrictSchemaTruncatedThenJson,
     TruncatedSalvage,
     DelayNormal { delay_ms: u64 },
+    OkOnceThenVmCrash { remaining_ok: usize },
 }
 
 #[derive(Clone)]
 struct MockOllamaState {
     behavior: Arc<Mutex<OllamaBehavior>>,
     requests: Arc<Mutex<Vec<Value>>>,
+    embed_requests: Arc<Mutex<Vec<Value>>>,
     tags_status: Arc<AtomicUsize>,
     models: Arc<Mutex<Vec<String>>>,
     custom_exclusion_rules: Arc<Mutex<Option<Vec<Value>>>>,
@@ -94,6 +96,7 @@ impl MockOllamaState {
         Self {
             behavior: Arc::new(Mutex::new(OllamaBehavior::Normal)),
             requests: Arc::new(Mutex::new(Vec::new())),
+            embed_requests: Arc::new(Mutex::new(Vec::new())),
             tags_status: Arc::new(AtomicUsize::new(200)),
             models: Arc::new(Mutex::new(vec![
                 "hf.co/Triago/NVIDIA-Nemotron-Nano-12B-v2-Q8_0-GGUF:Q8_0".to_owned(),
@@ -588,6 +591,26 @@ async fn start_mock_ollama() -> (String, MockOllamaState) {
                                 AxumJson(json!({ "message": { "role": "assistant", "content": content } })),
                             )
                         }
+                        OllamaBehavior::OkOnceThenVmCrash { remaining_ok } => {
+                            if remaining_ok > 0 {
+                                *st.behavior.lock().await = OllamaBehavior::OkOnceThenVmCrash {
+                                    remaining_ok: remaining_ok - 1,
+                                };
+                                let results: Vec<Value> =
+                                    candidates.iter().map(classify_candidate_mock).collect();
+                                let content = json!({ "results": results }).to_string();
+                                return (
+                                    StatusCode::OK,
+                                    AxumJson(json!({ "message": { "role": "assistant", "content": content } })),
+                                );
+                            }
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                AxumJson(json!({
+                                    "error": "model runner process has terminated: CUDA out of memory"
+                                })),
+                            )
+                        }
                         OllamaBehavior::Normal => {
                             let results: Vec<Value> =
                                 candidates.iter().map(classify_candidate_mock).collect();
@@ -603,7 +626,8 @@ async fn start_mock_ollama() -> (String, MockOllamaState) {
         )
         .route(
             "/api/embed",
-            post(|AxumJson(body): AxumJson<Value>| async move {
+            post(|State(st): State<MockOllamaState>, AxumJson(body): AxumJson<Value>| async move {
+                st.embed_requests.lock().await.push(body.clone());
                 let inputs: Vec<String> = match body.get("input") {
                     Some(Value::Array(arr)) => arr
                         .iter()
@@ -2577,6 +2601,14 @@ async fn scenario_31_incident_correlation_agent_flooding_and_encrypted_config() 
         pre_score_route: None,
         score_signals: Vec::new(),
         rules_version: None,
+        lane: None,
+        lane_group_key: None,
+        rule_counts: BTreeMap::new(),
+        unique_values: Vec::new(),
+        dpkg_same_hour: Vec::new(),
+        ip_also_in_lane4: false,
+        misp_match: false,
+        misp_details: Vec::new(),
         alerts: vec![AlertWrapper {
             alert_id: "st-1".into(),
             raw_wazuh_alert: json!({ "rule": { "id": "31101", "level": 7 } }),
@@ -2605,6 +2637,14 @@ async fn scenario_31_incident_correlation_agent_flooding_and_encrypted_config() 
         pre_score_route: None,
         score_signals: Vec::new(),
         rules_version: None,
+        lane: None,
+        lane_group_key: None,
+        rule_counts: BTreeMap::new(),
+        unique_values: Vec::new(),
+        dpkg_same_hour: Vec::new(),
+        ip_also_in_lane4: false,
+        misp_match: false,
+        misp_details: Vec::new(),
         alerts: vec![AlertWrapper {
             alert_id: "st-2".into(),
             raw_wazuh_alert: json!({ "rule": { "id": "31103", "level": 12 } }),
@@ -3089,6 +3129,14 @@ async fn scenario_35_playbook2_prescoring_misp_embedding_dedup_and_recall() {
         pre_score: None,
         pre_score_route: None,
         score_signals: vec![],
+        lane: None,
+        lane_group_key: None,
+        rule_counts: BTreeMap::new(),
+        unique_values: vec![],
+        dpkg_same_hour: vec![],
+        ip_also_in_lane4: false,
+        misp_match: false,
+        misp_details: vec![],
         agent_keys: HashSet::new(),
         ip_keys: HashSet::new(),
         sample_keys: HashSet::new(),
@@ -3585,4 +3633,783 @@ async fn scenario_36_neuropetra_ip_risk_score_prescoring_replaces_misp() {
     let susp_detail = susp_sig["detail"].as_str().unwrap();
     assert!(susp_detail.contains("Neuropetra:198.51.100.49"));
     assert!(susp_detail.contains("risk 49"));
+}
+
+#[laravel::test]
+async fn scenario_37_lane_routing_aggregation_correlations_and_daily_stats() {
+    let dir = TempDirGuard::new("sc37");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+
+    // Dedicated mock Ollama returning FALSE_POSITIVE for Jalur 1 (to verify Jalur 1 TRUE_POSITIVE guard)
+    // and capturing candidate payloads for correlation assertions.
+    let recorded_chats: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let chats_ref = Arc::clone(&recorded_chats);
+    let ollama_router = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async { AxumJson(json!({ "models": [{ "name": "qwen2.5:7b" }] })) }),
+        )
+        .route(
+            "/api/chat",
+            post(
+                |State(chats): State<Arc<Mutex<Vec<Value>>>>, body: AxumJson<Value>| async move {
+                    chats.lock().await.push(body.0.clone());
+                    let user_msg = body
+                        .0
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                        })
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let json_slice = user_msg
+                        .rsplit_once("\nKandidat batch:\n")
+                        .map(|(_, s)| s)
+                        .unwrap_or("[]");
+                    let cands: Vec<Value> = serde_json::from_str(json_slice).unwrap_or_default();
+                    let results: Vec<Value> = cands
+                        .iter()
+                        .map(|c| {
+                            let cid = c["candidate_id"].as_str().unwrap_or("c1");
+                            let jalur = c["jalur"].as_i64().unwrap_or(4);
+                            let verdict = if jalur == 1 {
+                                "FALSE_POSITIVE"
+                            } else {
+                                "NEEDS_REVIEW"
+                            };
+                            json!({
+                                "candidate_id": cid,
+                                "verdict": verdict,
+                                "group_key": format!("k-{cid}"),
+                                "incident_title": format!("Konteks LLM Jalur {jalur}"),
+                                "ai_reasoning": format!("Ringkasan konteks LLM untuk jalur {jalur}.")
+                            })
+                        })
+                        .collect();
+                    let content = json!({ "results": results }).to_string();
+                    AxumJson(json!({ "message": { "role": "assistant", "content": content } }))
+                },
+            ),
+        )
+        .with_state(chats_ref);
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = ollama_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(ollama_listener, ollama_router).await;
+    });
+    let ollama_url = format!("http://{ollama_addr}");
+
+    // Mock Neuropetra sidecar: 203.0.113.77 (risk 85 -> auto-pass), 198.51.100.55 (risk 10 -> stays LLM)
+    let sidecar_router = Router::new().route(
+        "/ip-intel",
+        get(
+            |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                let ips_param = params.get("ips").cloned().unwrap_or_default();
+                let mut cached = serde_json::Map::new();
+                for ip in ips_param
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if ip == "203.0.113.77" {
+                        cached.insert(
+                            ip.to_owned(),
+                            json!({ "risk_score": 85, "abuse_score": 90, "country_code": "RU" }),
+                        );
+                    } else if ip == "198.51.100.55" {
+                        cached.insert(
+                            ip.to_owned(),
+                            json!({ "risk_score": 10, "country_code": "ID" }),
+                        );
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    AxumJson(json!({ "status": "ok", "connected": true, "cached": cached })),
+                )
+            },
+        ),
+    );
+    let sidecar_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sidecar_addr = sidecar_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(sidecar_listener, sidecar_router).await;
+    });
+    let sidecar_url = format!("http://{sidecar_addr}");
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    let save_res = app
+        .post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b" },
+            "ipIntel": {
+                "enabled": true,
+                "mode": "sidecar",
+                "sidecarUrl": sidecar_url,
+                "queryTimeoutSec": 5
+            },
+            "preScoring": {
+                "enabled": false,
+                "ipIntelHighThreshold": 75
+            },
+            "laneRouting": {
+                "enabled": true,
+                "officialNoiseRuleIds": ["31533", "2902", "23506"],
+                "alwaysReportRuleIds": ["100023"],
+                "approvedBy": "soc-lead",
+                "neuropetraAutoPass": true,
+                "tzOffsetMinutes": 420
+            }
+        }))
+        .await;
+    save_res.assert_ok();
+    let save_json = save_res.json();
+    let lr_cfg = &save_json["config"]["laneRouting"];
+    assert_eq!(lr_cfg["enabled"], true);
+    assert_eq!(lr_cfg["approvedBy"], "soc-lead");
+    assert!(lr_cfg["approvedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    // Overrides saved in POST /api/triage/config take effect cleanly (not hardcoded)
+    assert_eq!(
+        lr_cfg["officialNoiseRuleIds"],
+        json!(["31533", "2902", "23506"])
+    );
+    assert_eq!(lr_cfg["alwaysReportRuleIds"], json!(["100023"]));
+
+    // Finalized approver defaults are exposed via GET /api/triage/config (`config.laneRoutingDefaults`)
+    let cfg_get = app.get("/api/triage/config").await;
+    cfg_get.assert_ok();
+    let cfg_get_json = cfg_get.json();
+    let defs = &cfg_get_json["config"]["laneRoutingDefaults"];
+    let has_id = |arr_key: &str, id: &str| {
+        defs[arr_key]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == id))
+    };
+    assert!(has_id("divertVulnRuleIds", "23504"));
+    assert!(has_id("divertVulnRuleIds", "19004"));
+    assert!(!has_id("divertVulnRuleIds", "23506"));
+    assert!(has_id("divertAgentHealthRuleIds", "30104"));
+    assert!(has_id("divertAgentHealthRuleIds", "30119"));
+    assert!(has_id("divertAgentHealthRuleIds", "30120"));
+    assert!(has_id("divertAgentHealthRuleIds", "404"));
+    assert!(has_id("divertAgentHealthRuleIds", "424"));
+    assert!(!has_id("divertAgentHealthRuleIds", "204"));
+    assert!(!has_id("divertAgentHealthRuleIds", "233"));
+    assert!(has_id("officialNoiseRuleIds", "100024"));
+    assert!(has_id("officialNoiseRuleIds", "2902"));
+    assert!(has_id("alwaysReportRuleIds", "513"));
+    assert!(has_id("alwaysReportRuleIds", "518"));
+    assert!(has_id("alwaysReportRuleIds", "521"));
+    assert!(has_id("alwaysReportRuleIds", "99902"));
+
+    // Keep all 17 alerts strictly inside one 15m, 1h, and local-day bucket within the 1h poll window.
+    let now_val = now_ms();
+    let base_ms = ((now_val - 1_200_000) / 900_000) * 900_000 + 60_000;
+    let ts_at = |offset_sec: i64| format_ms_iso(base_ms + offset_sec * 1_000);
+
+    let mut syscheck1 = make_hit(
+        "sc37-l3-1",
+        &ts_at(10),
+        Some("pradita"),
+        "server-lppm.pradita.ac.id",
+        "550",
+        7,
+        "Integrity checksum changed",
+        "",
+        "",
+        "",
+        "",
+        "Integrity checksum changed for: '/usr/bin/curl'",
+    );
+    syscheck1["_source"]
+        .as_object_mut()
+        .unwrap()
+        .insert("syscheck".into(), json!({ "path": "/usr/bin/curl" }));
+
+    let mut syscheck2 = make_hit(
+        "sc37-l3-2",
+        &ts_at(11),
+        Some("pradita"),
+        "server-lppm.pradita.ac.id",
+        "550",
+        7,
+        "Integrity checksum changed",
+        "",
+        "",
+        "",
+        "",
+        "Integrity checksum changed for: '/etc/nginx/nginx.conf'",
+    );
+    syscheck2["_source"]
+        .as_object_mut()
+        .unwrap()
+        .insert("syscheck".into(), json!({ "path": "/etc/nginx/nginx.conf" }));
+
+    let syscheck3 = make_hit(
+        "sc37-l3-3",
+        &ts_at(12),
+        Some("pradita"),
+        "server-lppm.pradita.ac.id",
+        "553",
+        7,
+        "File deleted",
+        "",
+        "",
+        "",
+        "",
+        "File '/etc/nginx/nginx.conf.bak' was deleted",
+    );
+
+    // dpkg alert 2902 is in officialNoiseRuleIds, yet Pass 0 still correlates it to Jalur 3!
+    let dpkg_hit = make_hit(
+        "sc37-dpkg-1",
+        &ts_at(13),
+        Some("pradita"),
+        "server-lppm.pradita.ac.id",
+        "2902",
+        7,
+        "Dpkg status installed package",
+        "",
+        "",
+        "",
+        "",
+        "2026-12-08 03:02:10 status installed curl:amd64 8.5.0-2ubuntu10.7",
+    );
+
+    wazuh
+        .set_hits(vec![
+            // Dialihkan A (3 alerts -> 1 group)
+            make_hit(
+                "sc37-diva-1",
+                &ts_at(1),
+                Some("petra"),
+                "web-01",
+                "23504",
+                7,
+                "CVE-2026-100034 affects linux-image",
+                "",
+                "",
+                "",
+                "",
+                "Vulnerability CVE-2026-100034 detected",
+            ),
+            make_hit(
+                "sc37-diva-2",
+                &ts_at(2),
+                Some("petra"),
+                "web-01",
+                "23504",
+                7,
+                "CVE-2026-100034 affects linux-image",
+                "",
+                "",
+                "",
+                "",
+                "Vulnerability CVE-2026-100034 detected",
+            ),
+            make_hit(
+                "sc37-diva-3",
+                &ts_at(3),
+                Some("petra"),
+                "web-01",
+                "23505",
+                10,
+                "CVE-2026-22222 affects openssl",
+                "",
+                "",
+                "",
+                "",
+                "Vulnerability CVE-2026-22222 detected",
+            ),
+            // Dialihkan B (2 alerts -> 1 group)
+            make_hit(
+                "sc37-divb-1",
+                &ts_at(4),
+                Some("petra"),
+                "web-01",
+                "202",
+                7,
+                "Agent event queue is 90% full",
+                "",
+                "",
+                "",
+                "",
+                "wazuh-agentd: queue 90% full",
+            ),
+            make_hit(
+                "sc37-divb-2",
+                &ts_at(5),
+                Some("petra"),
+                "web-01",
+                "203",
+                7,
+                "Agent event queue is flooded",
+                "",
+                "",
+                "",
+                "",
+                "wazuh-agentd: queue flooded",
+            ),
+            // Jalur 1: Lv 13 rule 23506 (even though listed in officialNoiseRuleIds -> NEVER filtered!)
+            make_hit(
+                "sc37-l1-1",
+                &ts_at(6),
+                Some("petra"),
+                "web-01",
+                "23506",
+                13,
+                "Critical kernel exploit CVE-2026-143211",
+                "",
+                "198.51.100.90",
+                "",
+                "",
+                "Kernel vulnerability exploitation detected",
+            ),
+            make_hit(
+                "sc37-l1-2",
+                &ts_at(7),
+                Some("petra"),
+                "web-01",
+                "23506",
+                13,
+                "Critical kernel exploit CVE-2026-143211",
+                "",
+                "198.51.100.90",
+                "",
+                "",
+                "Kernel vulnerability exploitation detected 2",
+            ),
+            // Jalur 2: 2 x rule 31151 from 198.51.100.55 + 1 x rule 31533 (official noise)
+            make_hit(
+                "sc37-l2-1",
+                &ts_at(8),
+                Some("sgu"),
+                "web-01",
+                "31151",
+                7,
+                "Multiple web server 400 errors",
+                "/admin/a",
+                "198.51.100.55",
+                "400",
+                "python-requests/2.31",
+                "GET /admin/a 400",
+            ),
+            make_hit(
+                "sc37-l2-2",
+                &ts_at(9),
+                Some("sgu"),
+                "web-01",
+                "31151",
+                7,
+                "Multiple web server 400 errors",
+                "/admin/b",
+                "198.51.100.55",
+                "400",
+                "python-requests/2.31",
+                "GET /admin/b 400",
+            ),
+            make_hit(
+                "sc37-l2-noise",
+                &ts_at(10),
+                Some("sgu"),
+                "web-01",
+                "31533",
+                7,
+                "Noisy high POST request rule",
+                "/api/ping",
+                "198.51.100.12",
+                "200",
+                "Mozilla/5.0",
+                "POST /api/ping 200",
+            ),
+            // Jalur 3 + dpkg 2902
+            syscheck1,
+            syscheck2,
+            syscheck3,
+            dpkg_hit,
+            // Jalur 4: 31103 (LLM, shares 198.51.100.55 with Jalur 2), 100023 (always-report auto-pass), 31510 (Neuropetra high risk auto-pass)
+            make_hit(
+                "sc37-l4-llm",
+                &ts_at(14),
+                Some("sgu"),
+                "web-01",
+                "31103",
+                8,
+                "SQL injection attempt",
+                "/search?q=1'+OR+1=1",
+                "198.51.100.55",
+                "403",
+                "sqlmap/1.7",
+                "GET /search?q=1'+OR+1=1 403",
+            ),
+            make_hit(
+                "sc37-l4-always",
+                &ts_at(15),
+                Some("petra"),
+                "app-02",
+                "100023",
+                8,
+                "Mandatory always-report web shell signal",
+                "/uploads/shell.php",
+                "198.51.100.70",
+                "200",
+                "curl/8.0",
+                "POST /uploads/shell.php",
+            ),
+            make_hit(
+                "sc37-l4-neuro",
+                &ts_at(16),
+                Some("petra"),
+                "app-02",
+                "31510",
+                8,
+                "High risk IP web probe",
+                "/wp-login.php",
+                "203.0.113.77",
+                "200",
+                "python-requests/2.31",
+                "POST /wp-login.php 200",
+            ),
+        ])
+        .await;
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+    let pj = poll_res.json();
+    assert_eq!(pj["fetchedCount"], 17);
+    // Excluded as official medium noise: sc37-l2-noise (31533) + sc37-dpkg-1 (2902) = 2; High rule 23506 NOT filtered!
+    assert_eq!(pj["excludedCount"], 2);
+    // Auto-passed medium groups: 100023 + 31510 (2 alerts)
+    assert_eq!(pj["preDirectCount"], 2);
+
+    let ws = &pj["snapshot"]["workerStatus"];
+    assert_eq!(ws["laneRoutingActive"], true);
+    assert_eq!(ws["lastBatchCount"], 17);
+    assert_eq!(ws["skippedSeenCount"], 0);
+    assert_eq!(ws["lastExcludedCount"], 2);
+    assert_eq!(ws["divertedACount"], 3);
+    assert_eq!(ws["divertedBCount"], 2);
+    assert_eq!(ws["lane1Count"], 2);
+    assert_eq!(ws["lane2Count"], 2);
+    assert_eq!(ws["lane3Count"], 3);
+    assert_eq!(ws["lane4Count"], 3);
+    assert_eq!(ws["laneGroupsCount"], 6);
+    assert_eq!(
+        ws["skippedSeenCount"].as_u64().unwrap()
+            + ws["lastExcludedCount"].as_u64().unwrap()
+            + ws["divertedACount"].as_u64().unwrap()
+            + ws["divertedBCount"].as_u64().unwrap()
+            + ws["lane1Count"].as_u64().unwrap()
+            + ws["lane2Count"].as_u64().unwrap()
+            + ws["lane3Count"].as_u64().unwrap()
+            + ws["lane4Count"].as_u64().unwrap(),
+        ws["lastBatchCount"].as_u64().unwrap()
+    );
+
+    // Check Ollama prompt payloads received cross-lane and dpkg correlations
+    let chats = recorded_chats.lock().await;
+    let combined_prompts: String = chats
+        .iter()
+        .filter_map(|c| c.pointer("/messages/1/content").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined_prompts.contains(r#""ip_juga_di_jalur_4":true"#),
+        "Jalur 2 candidate must include ip_juga_di_jalur_4:true when IP appears in Jalur 4 within 24h"
+    );
+    assert!(
+        combined_prompts.contains("curl 8.5.0-2ubuntu10.7"),
+        "Jalur 3 candidate must include correlated dpkg package installed in same hour"
+    );
+    drop(chats);
+
+    // Verify Queue groups: 6 groups total (lane_1, lane_2, lane_3, lane_4 llm, lane_4 always-report, lane_4 neuropetra)
+    let q_res = app.get("/api/triage/queue").await;
+    q_res.assert_ok();
+    let groups = q_res.json()["groups"].as_array().unwrap().clone();
+    assert_eq!(groups.len(), 6);
+
+    let l1 = groups
+        .iter()
+        .find(|g| g["lane"] == "lane_1")
+        .expect("missing Jalur 1 group");
+    assert_eq!(l1["alert_count"], 2);
+    assert_eq!(
+        l1["verdict"], "TRUE_POSITIVE",
+        "Jalur 1 must remain TRUE_POSITIVE even when LLM returned FALSE_POSITIVE"
+    );
+    assert!(
+        l1["ai_reasoning"].as_str().unwrap().contains("Konteks")
+            || l1["ai_reasoning"].as_str().unwrap().contains("jalur 1")
+    );
+
+    let l2 = groups
+        .iter()
+        .find(|g| g["lane"] == "lane_2")
+        .expect("missing Jalur 2 group");
+    assert_eq!(l2["alert_count"], 2);
+    assert_eq!(l2["ip_also_in_lane4"], true);
+
+    let l3 = groups
+        .iter()
+        .find(|g| g["lane"] == "lane_3")
+        .expect("missing Jalur 3 group");
+    assert_eq!(l3["alert_count"], 3);
+    assert_eq!(l3["rule_counts"]["550"], 2);
+    assert_eq!(l3["rule_counts"]["553"], 1);
+    let uvals = l3["unique_values"].as_array().unwrap();
+    assert!(uvals.iter().any(|v| v == "/usr/bin/curl"));
+    assert!(uvals.iter().any(|v| v == "/etc/nginx/nginx.conf"));
+    let dpkgs = l3["dpkg_same_hour"].as_array().unwrap();
+    assert!(dpkgs.iter().any(|p| p == "curl 8.5.0-2ubuntu10.7"));
+
+    let auto_pass_groups: Vec<&Value> = groups
+        .iter()
+        .filter(|g| g["pre_score_route"] == "lane_auto_pass")
+        .collect();
+    assert_eq!(auto_pass_groups.len(), 2);
+    assert!(auto_pass_groups.iter().all(|g| g["verdict"] == "TRUE_POSITIVE"));
+
+    // Verify stats: diverted A/B queues + daily lane GPU-load stats + conservation of alerts (sum == 17)
+    let stats_res = app.get("/api/triage/stats").await;
+    stats_res.assert_ok();
+    let sj = stats_res.json();
+    assert_eq!(sj["laneRoutingEnabled"], true);
+
+    let div_a = sj["divertedVulnGroups"].as_array().unwrap();
+    assert_eq!(div_a.len(), 1);
+    assert_eq!(div_a[0]["alertCount"], 3);
+    assert_eq!(div_a[0]["ruleCounts"]["23504"], 2);
+    assert_eq!(div_a[0]["ruleCounts"]["23505"], 1);
+    let diva_key = div_a[0]["key"].as_str().unwrap();
+
+    let div_b = sj["divertedAgentHealthGroups"].as_array().unwrap();
+    assert_eq!(div_b.len(), 1);
+    assert_eq!(div_b[0]["alertCount"], 2);
+    assert_eq!(div_b[0]["ruleCounts"]["202"], 1);
+    assert_eq!(div_b[0]["ruleCounts"]["203"], 1);
+
+    let daily = sj["laneDailyStats"].as_array().unwrap();
+    assert_eq!(daily.len(), 1);
+    let d0 = &daily[0];
+    let total_lane_alerts: u64 = d0["alertsByLane"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_u64)
+        .sum();
+    assert_eq!(total_lane_alerts, 17, "Conservation: every level 7+ alert enters exactly one lane");
+    assert_eq!(d0["noiseFilteredAlerts"], 2);
+    assert_eq!(d0["autoPassedGroups"], 2);
+    assert_eq!(d0["llmEvaluatedGroups"], 4);
+
+    // Verify diverted detail and export endpoints
+    let div_detail = app
+        .get(format!("/api/triage/lanes/diverted?lane=diverted_a&key={diva_key}"))
+        .await;
+    div_detail.assert_ok();
+    assert_eq!(div_detail.json()["alerts"].as_array().unwrap().len(), 3);
+
+    let export_res = app.get("/api/triage/lanes/export?lane=diverted_b").await;
+    export_res.assert_ok();
+    let ej = export_res.json();
+    assert_eq!(ej["ok"], true);
+    assert_eq!(ej["agentHealthNotificationCount"], 1);
+    assert_eq!(ej["vulnerabilityReportCount"], 0);
+
+    // Re-poll same window: all 17 re-fetched alerts are accounted in skippedSeenCount with 0 duplicates added.
+    let repoll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    repoll_res.assert_ok();
+    let rj = repoll_res.json();
+    let ws2 = &rj["snapshot"]["workerStatus"];
+    assert_eq!(ws2["lastBatchCount"], 17);
+    assert_eq!(ws2["skippedSeenCount"], 17);
+    assert_eq!(ws2["lastExcludedCount"], 0);
+    assert_eq!(ws2["divertedACount"], 0);
+    assert_eq!(ws2["divertedBCount"], 0);
+    assert_eq!(ws2["laneGroupsCount"], 0);
+    assert_eq!(rj["snapshot"]["groups"].as_array().unwrap().len(), 6);
+}
+
+#[laravel::test]
+async fn scenario_38_ollama_vm_crash_circuit_breaker_and_vram_safety() {
+    let dir = TempDirGuard::new("s38");
+    let (wazuh_url, wazuh) = start_mock_wazuh().await;
+    let (ollama_url, ollama) = start_mock_ollama().await;
+
+    let app = create_with_data_dir(&dir.path, &[]);
+
+    // Phase A: verify /api/embed unloads VRAM cleanly via keep_alive: 0
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": true,
+            "wazuh": { "url": wazuh_url, "allowSelfSigned": true },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:7b", "microBatchSize": 3 },
+            "preScoring": {
+                "enabled": false,
+                "embeddingDedupEnabled": true,
+                "embeddingModel": "bge-m3"
+            },
+            "laneRouting": { "enabled": false }
+        }))
+        .await
+        .assert_ok();
+
+    let now_val = now_ms();
+    wazuh
+        .set_hits(vec![
+            make_hit(
+                "emb-1",
+                &format_ms_iso(now_val - 40_000),
+                Some("petra"),
+                "p1",
+                "31103",
+                7,
+                "Distinct_topic_a alert",
+                "/distinct_a",
+                "10.10.1.1",
+                "404",
+                "curl",
+                "distinct_topic_a",
+            ),
+            make_hit(
+                "emb-2",
+                &format_ms_iso(now_val - 39_000),
+                Some("petra"),
+                "p2",
+                "31104",
+                7,
+                "Distinct_topic_b alert",
+                "/distinct_b",
+                "10.10.1.2",
+                "404",
+                "curl",
+                "distinct_topic_b",
+            ),
+        ])
+        .await;
+    app.post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await
+        .assert_ok();
+    {
+        let embeds = ollama.embed_requests.lock().await;
+        assert_eq!(embeds.len(), 1);
+        assert_eq!(embeds[0]["keep_alive"], 0);
+    }
+
+    // Phase B: 12 distinct candidates across 2 tenants (micro_batch_size=3 -> 4 chunks).
+    // Chunk 1 succeeds; Chunk 2 fails with CUDA OOM + retry fails -> circuit breaker trips!
+    app.post("/api/triage/purge").json(json!({})).await.assert_ok();
+    app.post("/api/triage/config")
+        .json(json!({
+            "preScoring": {
+                "enabled": false,
+                "embeddingDedupEnabled": false
+            },
+            "laneRouting": { "enabled": false }
+        }))
+        .await
+        .assert_ok();
+
+    let mut hits = Vec::new();
+    for i in 0..6 {
+        hits.push(make_hit(
+            &format!("vm-petra-{i}"),
+            &format_ms_iso(now_val - 30_000 + (i as i64) * 1_000),
+            Some("petra"),
+            &format!("petra-web-{i}"),
+            &format!("3110{}", 1 + i),
+            8,
+            &format!("Petra Probe {i}"),
+            &format!("/probe-p-{i}"),
+            &format!("198.51.10.{}", 10 + i),
+            "404",
+            "curl/8.0",
+            &format!("GET /probe-p-{i}"),
+        ));
+    }
+    for i in 0..6 {
+        hits.push(make_hit(
+            &format!("vm-sgu-{i}"),
+            &format_ms_iso(now_val - 20_000 + (i as i64) * 1_000),
+            Some("sgu"),
+            &format!("sgu-web-{i}"),
+            &format!("3120{}", 1 + i),
+            8,
+            &format!("Sgu Probe {i}"),
+            &format!("/probe-s-{i}"),
+            &format!("198.51.20.{}", 10 + i),
+            "403",
+            "python-requests",
+            &format!("GET /probe-s-{i}"),
+        ));
+    }
+    wazuh.set_hits(hits).await;
+
+    ollama.requests.lock().await.clear();
+    ollama
+        .set_behavior(OllamaBehavior::OkOnceThenVmCrash { remaining_ok: 1 })
+        .await;
+
+    let poll_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll_res.assert_ok();
+    let pj = poll_res.json();
+    let snap = &pj["snapshot"];
+    let groups = snap["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 12, "All 12 candidates must be preserved without data loss");
+
+    let unanalyzed_cnt = groups
+        .iter()
+        .filter(|g| g["unanalyzed"] == true)
+        .count();
+    let analyzed_cnt = groups
+        .iter()
+        .filter(|g| g["unanalyzed"] == false)
+        .count();
+    assert_eq!(analyzed_cnt, 3, "First batch (3 groups) already analyzed before crash");
+    assert_eq!(unanalyzed_cnt, 9, "Remaining 9 groups safely saved as Unanalyzed");
+    assert_eq!(snap["unanalyzedCount"], 9);
+
+    let ws = &snap["workerStatus"];
+    assert_eq!(ws["running"], false);
+    assert!(
+        ws["lastError"]
+            .as_str()
+            .is_some_and(|e| e.contains("Ollama/GPU tidak merespons")),
+        "workerStatus.lastError must surface the Ollama/GPU crash"
+    );
+
+    // Circuit breaker must prevent split-storm or hammering chunks 3 & 4:
+    // Chunk 1 (1 req ok) + Chunk 2 (1 initial + 1 retry) = at most 3 /api/chat calls.
+    let chat_calls = ollama.requests.lock().await.len();
+    assert!(
+        chat_calls <= 3,
+        "Expected <= 3 /api/chat calls with circuit breaker, got {chat_calls}"
+    );
+
+    // Phase C: VM recovers -> Re-analyze AI completes all remaining 9 groups and clears lastError.
+    ollama.set_behavior(OllamaBehavior::Normal).await;
+    let re_res = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "reanalyze_ai", "source": "queue" }))
+        .await;
+    re_res.assert_ok();
+    let rj = re_res.json();
+    assert_eq!(rj["snapshot"]["unanalyzedCount"], 0);
+    assert!(rj["snapshot"]["workerStatus"]["lastError"].is_null());
 }

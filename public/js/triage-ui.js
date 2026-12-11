@@ -62,6 +62,7 @@
     snapshot: null,
     verdictFilter: 'TRUE_POSITIVE',
     tenantFilter: '',
+    laneFilter: '',
     search: '',
     page: 1,
     overview: null,
@@ -108,6 +109,7 @@
       snapshot: null,
       verdictFilter: 'TRUE_POSITIVE',
       tenantFilter: '',
+      laneFilter: '',
       search: '',
       selectedGroupIds: new Set(),
       expandedGroupIds: new Set(),
@@ -267,9 +269,83 @@
     triageState.lastFocusRawModal = null;
   }
 
-  function toLocalDatetimeValue(d) {
+  const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+  function getWibParts(d = new Date()) {
     const pad = (n) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const shifted = new Date(d.getTime() + WIB_OFFSET_MS);
+    return {
+      date: `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`,
+      hour: pad(shifted.getUTCHours()),
+      min: pad(shifted.getUTCMinutes()),
+    };
+  }
+
+  function populateWibTimeSelects() {
+    const pad = (n) => String(n).padStart(2, '0');
+    const hourOpts = Array.from({ length: 24 }, (_, i) => {
+      const v = pad(i);
+      return `<option value="${v}">${v}</option>`;
+    }).join('');
+    const minOpts = Array.from({ length: 60 }, (_, i) => {
+      const v = pad(i);
+      return `<option value="${v}">${v}</option>`;
+    }).join('');
+    document.querySelectorAll('.wib-time-select[data-wib-kind="hour"]').forEach((el) => {
+      if (!el.options.length) el.innerHTML = hourOpts;
+    });
+    document.querySelectorAll('.wib-time-select[data-wib-kind="min"]').forEach((el) => {
+      if (!el.options.length) el.innerHTML = minOpts;
+    });
+  }
+
+  function setWibPickerDate(targetPrefix, dateObj) {
+    const parts = getWibParts(dateObj);
+    const dEl = $(`#${targetPrefix}-date`);
+    const hEl = $(`#${targetPrefix}-hour`);
+    const mEl = $(`#${targetPrefix}-min`);
+    if (dEl) dEl.value = parts.date;
+    if (hEl) hEl.value = parts.hour;
+    if (mEl) mEl.value = parts.min;
+  }
+
+  function hasWibPickerValue(targetPrefix) {
+    return Boolean(String($(`#${targetPrefix}-date`)?.value || '').trim());
+  }
+
+  function isWibNowMode(targetPrefix) {
+    return $(`#btn-${targetPrefix}-now`)?.getAttribute('aria-pressed') === 'true';
+  }
+
+  function setWibNowMode(targetPrefix, enabled) {
+    const on = Boolean(enabled);
+    const btn = $(`#btn-${targetPrefix}-now`);
+    const wrap = $(`#${targetPrefix}-picker`);
+    if (btn) {
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+    if (wrap) wrap.classList.toggle('is-now', on);
+    if (on) setWibPickerDate(targetPrefix, new Date());
+    for (const suffix of ['date', 'hour', 'min']) {
+      const el = $(`#${targetPrefix}-${suffix}`);
+      if (el) el.disabled = on;
+    }
+  }
+
+  function readWibPickerIso(targetPrefix, endOfMinute = false) {
+    if (isWibNowMode(targetPrefix)) {
+      const now = new Date();
+      setWibPickerDate(targetPrefix, now);
+      return now.toISOString();
+    }
+    const dateVal = String($(`#${targetPrefix}-date`)?.value || '').trim();
+    if (!dateVal) return '';
+    const hourVal = String($(`#${targetPrefix}-hour`)?.value || '00').padStart(2, '0');
+    const minVal = String($(`#${targetPrefix}-min`)?.value || '00').padStart(2, '0');
+    const secVal = endOfMinute ? '59' : '00';
+    const dt = new Date(`${dateVal}T${hourVal}:${minVal}:${secVal}+07:00`);
+    return Number.isNaN(dt.getTime()) ? '' : dt.toISOString();
   }
 
   /* ---------------- Shared Wazuh Discover Flattener & Table ---------------- */
@@ -1323,15 +1399,79 @@
     }
   }
 
+  async function openDivertedGroupInspector(entry, returnView = 'triage-prescoring', triggerBtn = null) {
+    if (!entry || !entry.key) return;
+    const prevText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Memuat…';
+    }
+    try {
+      const res = await B.apiFetch(
+        `/api/triage/lanes/diverted?lane=${encodeURIComponent(entry.lane || '')}&key=${encodeURIComponent(entry.key)}`,
+      );
+      const alerts = Array.isArray(res?.alerts) ? res.alerts : [];
+      if (!alerts.length) {
+        B.toast({
+          type: 'info',
+          title: 'Belum ada sampel log untuk grup dialihkan ini',
+        });
+        return;
+      }
+      const laneName = entry.lane === 'diverted_a' ? 'Dialihkan A (Vulnerability)' : 'Dialihkan B (Kesehatan Agent)';
+      openAlertInspector({
+        source: 'history',
+        returnView,
+        title: `${laneName}: ${entry.agent || '—'} · ${entry.bucketLabel || '—'}`,
+        tenant: entry.tenant || 'unknown',
+        badges: [
+          { text: laneName, cls: 'mode-reporting' },
+          { text: `Lv ${Number(entry.maxRuleLevel || 0)}`, cls: 'mode-reporting' },
+          { text: `${alerts.length} dari ${Number(entry.alertCount || alerts.length)} alert`, cls: 'mode-reporting' },
+        ],
+        alerts,
+      });
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal memuat detail jalur dialihkan', body: err.message });
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
+    }
+  }
+
+  async function downloadDivertedExport(lane, filename) {
+    try {
+      const data = await B.apiFetch(`/api/triage/lanes/export?lane=${encodeURIComponent(lane)}`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      B.toast({ type: 'error', title: 'Gagal mengunduh ekspor jalur', body: err.message });
+    }
+  }
+
   function renderPreScoringResultsPage() {
     const psCfg = triageState.config?.preScoring || {};
+    const lrCfg = triageState.config?.laneRouting || {};
     const psEnabled = Boolean(psCfg.enabled);
+    const lrEnabled = Boolean(lrCfg.enabled);
     const directThresh = Number(psCfg.directSelectThreshold ?? 5);
     const greyMin = Number(psCfg.greyZoneMin ?? 2);
     const ws = triageState.snapshot?.workerStatus || triageState.overview?.workerStatus || {};
     const allGroups = triageState.snapshot?.groups || [];
     const allDropped = triageState.statsData?.preDroppedEntries || [];
     const allDedup = triageState.statsData?.embeddingDedupEntries || [];
+    const allDivA = triageState.statsData?.divertedVulnGroups || [];
+    const allDivB = triageState.statsData?.divertedAgentHealthGroups || [];
+    const allDaily = triageState.statsData?.laneDailyStats || [];
 
     const tf = String(triageState.tenantFilter || '').trim().toLowerCase();
     const q = String(triageState.preScoreSearch || '').trim().toLowerCase();
@@ -1386,10 +1526,29 @@
       return hay.includes(q);
     };
 
-    const directGroups = allGroups.filter((g) => g.pre_score_route === 'direct_select' && matchGroup(g));
+    const matchDiverted = (r) => {
+      if (tf && String(r.tenant || '').trim().toLowerCase() !== tf) return false;
+      if (!q) return true;
+      const hay = [
+        r.tenant,
+        r.agent,
+        r.bucketLabel,
+        ...Object.keys(r.ruleCounts || {}),
+        ...(r.ruleDescriptions || []),
+        ...(r.uniqueValues || []),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    };
+
+    const directGroups = allGroups.filter(
+      (g) => (g.pre_score_route === 'direct_select' || g.pre_score_route === 'lane_auto_pass') && matchGroup(g),
+    );
     const greyGroups = allGroups.filter((g) => g.pre_score_route === 'grey_zone' && matchGroup(g));
     const droppedRows = allDropped.filter(matchDrop);
     const dedupRows = allDedup.filter(matchDedup);
+    const divARows = allDivA.filter(matchDiverted);
+    const divBRows = allDivB.filter(matchDiverted);
+    const dailyRows = allDaily.filter((d) => !q || String(d.date || '').toLowerCase().includes(q));
 
     const sumGroupAlerts = (list) => list.reduce((acc, g) => acc + Number(g.alert_count || g.alerts?.length || 0), 0);
     const directAlerts = sumGroupAlerts(directGroups);
@@ -1397,6 +1556,8 @@
     const droppedAlerts = droppedRows.reduce((acc, r) => acc + Number(r.count || 0), 0);
     const dedupSavedTotal = dedupRows.reduce((acc, r) => acc + Number(r.mergedCandidates || 0), 0);
     const dedupAlertsTotal = dedupRows.reduce((acc, r) => acc + Number(r.mergedAlerts || 0), 0);
+    const divAAlerts = divARows.reduce((acc, r) => acc + Number(r.alertCount || 0), 0);
+    const divBAlerts = divBRows.reduce((acc, r) => acc + Number(r.alertCount || 0), 0);
     const totalBadge = directGroups.length + droppedAlerts + dedupSavedTotal;
 
     const sideBadge = $('#tab-triage-prescoring-count');
@@ -1410,11 +1571,18 @@
 
     const statusPill = $('#ps-res-status-pill');
     if (statusPill) {
-      statusPill.textContent = psEnabled ? 'Pre-Scoring Aktif' : 'Pre-Scoring Nonaktif';
-      statusPill.className = psEnabled ? 'sync-pill' : 'sync-pill idle';
+      if (lrEnabled) {
+        statusPill.textContent = psEnabled ? 'Routing Jalur + Pre-Scoring Aktif' : 'Routing Jalur Aktif';
+        statusPill.className = 'sync-pill';
+      } else {
+        statusPill.textContent = psEnabled ? 'Pre-Scoring Aktif' : 'Pre-Scoring Nonaktif';
+        statusPill.className = psEnabled ? 'sync-pill' : 'sync-pill idle';
+      }
     }
     if ($('#ps-res-thresholds')) {
-      $('#ps-res-thresholds').textContent = `Bypass >= ${directThresh} · Zona Abu-abu >= ${greyMin}`;
+      $('#ps-res-thresholds').textContent = lrEnabled
+        ? '6 Jalur Tetap (Dialihkan A/B · Jalur 1–4)'
+        : `Bypass >= ${directThresh} · Zona Abu-abu >= ${greyMin}`;
     }
 
     if ($('#ps-kpi-direct-val')) $('#ps-kpi-direct-val').textContent = String(directGroups.length);
@@ -1435,8 +1603,12 @@
     if ($('#ps-tab-count-dropped')) $('#ps-tab-count-dropped').textContent = String(droppedAlerts);
     if ($('#ps-tab-count-grey')) $('#ps-tab-count-grey').textContent = String(greyGroups.length);
     if ($('#ps-tab-count-dedup')) $('#ps-tab-count-dedup').textContent = String(dedupSavedTotal);
+    if ($('#ps-tab-count-diva')) $('#ps-tab-count-diva').textContent = String(divAAlerts);
+    if ($('#ps-tab-count-divb')) $('#ps-tab-count-divb').textContent = String(divBAlerts);
+    if ($('#ps-tab-count-daily')) $('#ps-tab-count-daily').textContent = String(dailyRows.length);
 
-    const activeTab = ['direct', 'dropped', 'grey', 'dedup'].includes(triageState.preScoreTab) ? triageState.preScoreTab : 'dropped';
+    const allowedTabs = ['direct', 'dropped', 'grey', 'dedup', 'diverted_a', 'diverted_b', 'lane_daily'];
+    const activeTab = allowedTabs.includes(triageState.preScoreTab) ? triageState.preScoreTab : 'dropped';
     document.querySelectorAll('.ps-res-tab-btn[data-ps-tab]').forEach((btn) => {
       const on = btn.dataset.psTab === activeTab;
       btn.classList.toggle('active', on);
@@ -1446,6 +1618,9 @@
     if ($('#ps-panel-dropped')) $('#ps-panel-dropped').hidden = activeTab !== 'dropped';
     if ($('#ps-panel-grey')) $('#ps-panel-grey').hidden = activeTab !== 'grey';
     if ($('#ps-panel-dedup')) $('#ps-panel-dedup').hidden = activeTab !== 'dedup';
+    if ($('#ps-panel-diva')) $('#ps-panel-diva').hidden = activeTab !== 'diverted_a';
+    if ($('#ps-panel-divb')) $('#ps-panel-divb').hidden = activeTab !== 'diverted_b';
+    if ($('#ps-panel-daily')) $('#ps-panel-daily').hidden = activeTab !== 'lane_daily';
 
     if (viewEl.hidden) return;
 
@@ -1580,6 +1755,82 @@
           openEmbeddingDedupInspector(r, 'triage-prescoring', e.currentTarget);
         });
         dedupBody.appendChild(tr);
+      }
+    }
+
+    const fmtRuleCounts = (rc) => Object.entries(rc || {}).map(([k, v]) => `${k} (${v}x)`).join(', ') || '—';
+
+    const divABody = $('#ps-diva-tbody');
+    const divAEmpty = $('#ps-diva-empty');
+    if (divABody && divAEmpty) {
+      divABody.innerHTML = '';
+      divAEmpty.hidden = divARows.length > 0;
+      for (const r of divARows) {
+        const tr = document.createElement('tr');
+        const cveTxt = (r.uniqueValues || []).join(', ') || '—';
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
+          <td class="mono">${B.esc(r.agent || '—')}</td>
+          <td class="mono">${B.esc(r.bucketLabel || '—')}</td>
+          <td><span class="mono">${B.esc(fmtRuleCounts(r.ruleCounts))}</span><div class="field-hint">${B.esc((r.ruleDescriptions || [])[0] || '')}</div></td>
+          <td class="mono">${B.esc(cveTxt)}</td>
+          <td class="mono">${Number(r.alertCount || 0)}</td>
+          <td><button type="button" class="btn ghost btn-xs ps-act-diva-inspect">Lihat Alert</button></td>
+        `;
+        tr.querySelector('.ps-act-diva-inspect')?.addEventListener('click', (e) => {
+          openDivertedGroupInspector(r, 'triage-prescoring', e.currentTarget);
+        });
+        divABody.appendChild(tr);
+      }
+    }
+
+    const divBBody = $('#ps-divb-tbody');
+    const divBEmpty = $('#ps-divb-empty');
+    if (divBBody && divBEmpty) {
+      divBBody.innerHTML = '';
+      divBEmpty.hidden = divBRows.length > 0;
+      for (const r of divBRows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
+          <td class="mono">${B.esc(r.agent || '—')}</td>
+          <td class="mono">${B.esc(r.bucketLabel || '—')}</td>
+          <td><span class="mono">${B.esc(fmtRuleCounts(r.ruleCounts))}</span><div class="field-hint">${B.esc((r.ruleDescriptions || [])[0] || '')}</div></td>
+          <td class="mono">${Number(r.alertCount || 0)}</td>
+          <td class="mono">${r.lastSeen ? B.esc(B.fmtWib(r.lastSeen)) : '—'}</td>
+          <td><button type="button" class="btn ghost btn-xs ps-act-divb-inspect">Lihat Alert</button></td>
+        `;
+        tr.querySelector('.ps-act-divb-inspect')?.addEventListener('click', (e) => {
+          openDivertedGroupInspector(r, 'triage-prescoring', e.currentTarget);
+        });
+        divBBody.appendChild(tr);
+      }
+    }
+
+    const dailyBody = $('#ps-daily-tbody');
+    const dailyEmpty = $('#ps-daily-empty');
+    if (dailyBody && dailyEmpty) {
+      dailyBody.innerHTML = '';
+      dailyEmpty.hidden = dailyRows.length > 0;
+      const cell = (row, laneKey) => {
+        const g = Number(row.groupsByLane?.[laneKey] || 0);
+        const a = Number(row.alertsByLane?.[laneKey] || 0);
+        return `${g}g / ${a}a`;
+      };
+      for (const d of dailyRows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td class="mono"><strong>${B.esc(d.date || '—')}</strong></td>
+          <td class="mono">${B.esc(cell(d, 'diverted_a'))}</td>
+          <td class="mono">${B.esc(cell(d, 'diverted_b'))}</td>
+          <td class="mono">${B.esc(cell(d, 'lane_1'))}</td>
+          <td class="mono">${B.esc(cell(d, 'lane_2'))}</td>
+          <td class="mono">${B.esc(cell(d, 'lane_3'))}</td>
+          <td class="mono">${B.esc(cell(d, 'lane_4'))}</td>
+          <td class="mono">${Number(d.noiseFilteredAlerts || 0)}</td>
+          <td class="mono">${Number(d.autoPassedGroups || 0)} / ${Number(d.llmEvaluatedGroups || 0)}</td>
+        `;
+        dailyBody.appendChild(tr);
       }
     }
   }
@@ -1863,10 +2114,10 @@
     }
     if (res?.snapshot) {
       if (res.source === 'batch24h') {
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         renderBatch24hView();
       } else {
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         renderTriageView();
       }
     }
@@ -1928,24 +2179,14 @@
   }
 
   function switchSettingsSubTab(tab) {
-    const mode = (tab === 'ollama' || tab === 'diptera' || tab === 'ipintel' || tab === 'prescoring') ? tab : 'wazuh';
+    const allowed = ['wazuh', 'ollama', 'diptera', 'ipintel', 'prescoring', 'lanes', 'misp', 'dedup'];
+    const mode = allowed.includes(tab) ? tab : 'wazuh';
     triageState.settingsTab = mode;
-    $('#set-mode-wazuh')?.classList.toggle('active', mode === 'wazuh');
-    $('#set-mode-wazuh')?.setAttribute('aria-pressed', String(mode === 'wazuh'));
-    $('#set-mode-ollama')?.classList.toggle('active', mode === 'ollama');
-    $('#set-mode-ollama')?.setAttribute('aria-pressed', String(mode === 'ollama'));
-    $('#set-mode-diptera')?.classList.toggle('active', mode === 'diptera');
-    $('#set-mode-diptera')?.setAttribute('aria-pressed', String(mode === 'diptera'));
-    $('#set-mode-ipintel')?.classList.toggle('active', mode === 'ipintel');
-    $('#set-mode-ipintel')?.setAttribute('aria-pressed', String(mode === 'ipintel'));
-    $('#set-mode-prescoring')?.classList.toggle('active', mode === 'prescoring');
-    $('#set-mode-prescoring')?.setAttribute('aria-pressed', String(mode === 'prescoring'));
-
-    if ($('#settings-wazuh-panel')) $('#settings-wazuh-panel').hidden = mode !== 'wazuh';
-    if ($('#settings-ollama-panel')) $('#settings-ollama-panel').hidden = mode !== 'ollama';
-    if ($('#settings-diptera-panel')) $('#settings-diptera-panel').hidden = mode !== 'diptera';
-    if ($('#settings-ipintel-panel')) $('#settings-ipintel-panel').hidden = mode !== 'ipintel';
-    if ($('#settings-prescoring-panel')) $('#settings-prescoring-panel').hidden = mode !== 'prescoring';
+    for (const k of allowed) {
+      $(`#set-mode-${k}`)?.classList.toggle('active', mode === k);
+      $(`#set-mode-${k}`)?.setAttribute('aria-pressed', String(mode === k));
+      if ($(`#settings-${k}-panel`)) $(`#settings-${k}-panel`).hidden = mode !== k;
+    }
     if (!triageState.config) loadTriageConfig();
   }
 
@@ -2052,6 +2293,25 @@
     if ($('#trg-ps-emb-enabled')) $('#trg-ps-emb-enabled').checked = Boolean(ps.embeddingDedupEnabled);
     if ($('#trg-ps-emb-model')) $('#trg-ps-emb-model').value = ps.embeddingModel || 'bge-m3';
     if ($('#trg-ps-emb-thresh')) $('#trg-ps-emb-thresh').value = String(ps.embeddingSimilarityThreshold ?? 0.90);
+
+    const lr = cfg.laneRouting || {};
+    const joinList = (arr) => Array.isArray(arr) ? arr.join(', ') : '';
+    if ($('#trg-lr-enabled')) $('#trg-lr-enabled').checked = Boolean(lr.enabled);
+    if ($('#trg-lr-neuropetra-autopass')) $('#trg-lr-neuropetra-autopass').checked = lr.neuropetraAutoPass !== false;
+    if ($('#trg-lr-divert-a')) $('#trg-lr-divert-a').value = joinList(lr.divertVulnRuleIds);
+    if ($('#trg-lr-divert-b')) $('#trg-lr-divert-b').value = joinList(lr.divertAgentHealthRuleIds);
+    if ($('#trg-lr-lane2')) $('#trg-lr-lane2').value = joinList(lr.lane2WebVolumeRuleIds);
+    if ($('#trg-lr-lane3')) $('#trg-lr-lane3').value = joinList(lr.lane3HostContextRuleIds);
+    if ($('#trg-lr-dpkg')) $('#trg-lr-dpkg').value = joinList(lr.dpkgRuleIds);
+    if ($('#trg-lr-lane4')) $('#trg-lr-lane4').value = joinList(lr.lane4AttackRuleIds);
+    if ($('#trg-lr-official-noise')) $('#trg-lr-official-noise').value = joinList(lr.officialNoiseRuleIds);
+    if ($('#trg-lr-always-report')) $('#trg-lr-always-report').value = joinList(lr.alwaysReportRuleIds);
+    if ($('#trg-lr-approved-by')) $('#trg-lr-approved-by').value = lr.approvedBy || '';
+    if ($('#trg-lr-approved-at')) {
+      $('#trg-lr-approved-at').textContent = lr.approvedAt
+        ? `Disetujui ${B.fmtWib(lr.approvedAt)}`
+        : 'Belum disetujui';
+    }
 
     triageState.exclusions = Array.isArray(cfg.exclusionRules) ? cfg.exclusionRules : [];
     setSettingsDirty(false);
@@ -2398,12 +2658,25 @@
     };
     const apiKey = $('#trg-ps-misp-key')?.value || '';
     if (apiKey) preScoring.mispApiKey = apiKey;
-    return { preScoring };
+    const laneRouting = {
+      enabled: Boolean($('#trg-lr-enabled')?.checked),
+      neuropetraAutoPass: Boolean($('#trg-lr-neuropetra-autopass')?.checked),
+      divertVulnRuleIds: splitList('#trg-lr-divert-a'),
+      divertAgentHealthRuleIds: splitList('#trg-lr-divert-b'),
+      lane2WebVolumeRuleIds: splitList('#trg-lr-lane2'),
+      lane3HostContextRuleIds: splitList('#trg-lr-lane3'),
+      dpkgRuleIds: splitList('#trg-lr-dpkg'),
+      lane4AttackRuleIds: splitList('#trg-lr-lane4'),
+      officialNoiseRuleIds: splitList('#trg-lr-official-noise'),
+      alwaysReportRuleIds: splitList('#trg-lr-always-report'),
+      approvedBy: ($('#trg-lr-approved-by')?.value || '').trim(),
+    };
+    return { preScoring, laneRouting };
   }
 
-  async function savePreScoringConfig() {
+  async function savePreScoringConfig(triggerBtn = null) {
     const payload = buildPreScoringConfigPayload();
-    const btn = $('#btn-save-ps-cfg');
+    const btn = triggerBtn || $('#btn-save-ps-cfg');
     if (btn) btn.disabled = true;
     try {
       const res = await B.apiFetch('/api/triage/config', {
@@ -2415,9 +2688,9 @@
         fillTriageConfigForm(res.config);
         syncConfigToSnapshot(res.config);
       }
-      B.toast({ type: 'success', title: 'Pengaturan Pre-Scoring & MISP disimpan' });
+      B.toast({ type: 'success', title: 'Pengaturan triase disimpan' });
     } catch (err) {
-      B.toast({ type: 'error', title: 'Gagal menyimpan Pre-Scoring & MISP', body: err.message });
+      B.toast({ type: 'error', title: 'Gagal menyimpan pengaturan', body: err.message });
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -2504,7 +2777,7 @@
         body: '{}',
       });
       if (res?.snapshot) {
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         renderTriageView();
         refreshInspectorIfOpen();
       }
@@ -2607,15 +2880,135 @@
     }).join('');
   }
 
+  function setQueueSnapshot(nextSnap, isBatch24h = false) {
+    if (!nextSnap) return;
+    if (Array.isArray(nextSnap.groups)) {
+      nextSnap._groupsLoaded = true;
+      mergeCachedAlerts(nextSnap.groups, isBatch24h);
+    }
+    if (isBatch24h) {
+      triageState.batch24h.snapshot = nextSnap;
+    } else {
+      triageState.snapshot = nextSnap;
+    }
+  }
+
+  function hasLoadedGroups(snap) {
+    return Boolean(
+      snap
+      && Array.isArray(snap.groups)
+      && (snap._groupsLoaded === true || snap.groups.length > 0 || Number(snap.counts?.total || 0) === 0),
+    );
+  }
+
+  function normalizeGroupVerdict(g) {
+    if (g?.verdict === 'TRUE_POSITIVE') return 'TRUE_POSITIVE';
+    if (g?.verdict === 'FALSE_POSITIVE') return 'FALSE_POSITIVE';
+    return 'NEEDS_REVIEW';
+  }
+
+  function filterGroupsIgnoringLane(groups, bucket) {
+    const tf = (bucket?.tenantFilter || '').toLowerCase();
+    const q = (bucket?.search || '').trim().toLowerCase();
+    return (groups || []).filter((g) => {
+      if (tf && String(g.tenant_mapped || '').toLowerCase() !== tf) return false;
+      if (q) {
+        const hay = [
+          g.incident_title,
+          g.ai_reasoning,
+          g.tenant_mapped,
+          ...(g.source_ips || []),
+          ...(g.rule_ids || []),
+          ...(g.agents || []).map((a) => a.name),
+          ...(g.alerts || []).map((a) => a.alert_id),
+        ].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function filterGroupsIgnoringVerdict(groups, bucket) {
+    const lf = String(bucket?.laneFilter || '').trim().toLowerCase();
+    const base = filterGroupsIgnoringLane(groups, bucket);
+    if (!lf) return base;
+    if (lf === '__none__') return base.filter((g) => !g.lane);
+    return base.filter((g) => String(g.lane || '').toLowerCase() === lf);
+  }
+
+  function syncLaneFilterSelect(selEl, groups, bucket) {
+    if (!selEl) return;
+    const base = filterGroupsIgnoringLane(groups, bucket);
+    let c1 = 0;
+    let c2 = 0;
+    let c3 = 0;
+    let c4 = 0;
+    let cNone = 0;
+    for (const g of base) {
+      const lane = String(g.lane || '').toLowerCase();
+      if (lane === 'lane_1') c1 += 1;
+      else if (lane === 'lane_2') c2 += 1;
+      else if (lane === 'lane_3') c3 += 1;
+      else if (lane === 'lane_4') c4 += 1;
+      else cNone += 1;
+    }
+    const active = String(bucket?.laneFilter || '').trim().toLowerCase();
+    const opts = [
+      { value: '', label: `Semua Jalur (${base.length})` },
+      { value: 'lane_1', label: `Jalur 1 · High/Crit (${c1})` },
+      { value: 'lane_2', label: `Jalur 2 · Web Vol (${c2})` },
+      { value: 'lane_3', label: `Jalur 3 · Host (${c3})` },
+      { value: 'lane_4', label: `Jalur 4 · Serangan (${c4})` },
+    ];
+    if (cNone > 0 || active === '__none__') {
+      opts.push({ value: '__none__', label: `Tanpa Jalur (${cNone})` });
+    }
+    selEl.innerHTML = opts.map((o) => `<option value="${o.value}">${B.esc(o.label)}</option>`).join('');
+    selEl.value = opts.some((o) => o.value === active) ? active : '';
+  }
+
+  function summarizeGroupsClient(groups) {
+    let TRUE_POSITIVE = 0;
+    let NEEDS_REVIEW = 0;
+    let FALSE_POSITIVE = 0;
+    let tpAlerts = 0;
+    let revAlerts = 0;
+    let fpAlerts = 0;
+    for (const g of groups || []) {
+      const v = normalizeGroupVerdict(g);
+      const cnt = Number(g.alert_count || g.alerts?.length || 0);
+      if (v === 'TRUE_POSITIVE') {
+        TRUE_POSITIVE += 1;
+        tpAlerts += cnt;
+      } else if (v === 'FALSE_POSITIVE') {
+        FALSE_POSITIVE += 1;
+        fpAlerts += cnt;
+      } else {
+        NEEDS_REVIEW += 1;
+        revAlerts += cnt;
+      }
+    }
+    return {
+      TRUE_POSITIVE,
+      NEEDS_REVIEW,
+      FALSE_POSITIVE,
+      total: TRUE_POSITIVE + NEEDS_REVIEW + FALSE_POSITIVE,
+      tpAlerts,
+      revAlerts,
+      fpAlerts,
+      totalAlerts: tpAlerts + revAlerts + fpAlerts,
+    };
+  }
+
   /* ---------------- Triage Queue (View: triage) ---------------- */
 
-  function updateVerdictCounts(prefix, snap, badgeSel) {
+  function updateVerdictCounts(prefix, snap, badgeSel, bucket = null) {
     if (!snap) return;
-    const c = snap.counts || {};
+    const globalCounts = snap.counts || {};
     const badge = $(badgeSel);
     if (badge) {
-      const activeCount = Number(c.TRUE_POSITIVE || 0) + Number(c.NEEDS_REVIEW || 0);
-      badge.textContent = String(c.total || 0);
+      const activeCount = Number(globalCounts.TRUE_POSITIVE || 0) + Number(globalCounts.NEEDS_REVIEW || 0);
+      badge.textContent = String(globalCounts.total ?? (snap.groups?.length || 0));
       badge.classList.toggle('has-pending', activeCount > 0);
     }
     if (prefix === 'trg') {
@@ -2624,6 +3017,9 @@
         histBadge.textContent = String(snap.historyCount);
       }
     }
+    const c = (bucket && hasLoadedGroups(snap))
+      ? summarizeGroupsClient(filterGroupsIgnoringVerdict(snap.groups, bucket))
+      : globalCounts;
     const tpEl = $(`#${prefix}-count-tp`);
     const revEl = $(`#${prefix}-count-review`);
     const fpEl = $(`#${prefix}-count-fp`);
@@ -2635,7 +3031,7 @@
   }
 
   function updateSidebarBadges(snap) {
-    updateVerdictCounts('trg', snap, '#tab-triage-count');
+    updateVerdictCounts('trg', snap, '#tab-triage-count', triageState);
     if (snap && typeof snap.exclusionRulesCount === 'number') {
       syncExclusionBadge(snap.exclusionRulesCount);
     }
@@ -2907,26 +3303,9 @@
 
   function filterVisibleGroupsFor(groups, bucket) {
     const v = bucket.verdictFilter;
-    const tf = (bucket.tenantFilter || '').toLowerCase();
-    const q = (bucket.search || '').trim().toLowerCase();
-
-    return groups.filter((g) => {
-      if (v && v !== 'ALL' && g.verdict !== v) return false;
-      if (tf && String(g.tenant_mapped || '').toLowerCase() !== tf) return false;
-      if (q) {
-        const hay = [
-          g.incident_title,
-          g.ai_reasoning,
-          g.tenant_mapped,
-          ...(g.source_ips || []),
-          ...(g.rule_ids || []),
-          ...(g.agents || []).map((a) => a.name),
-          ...(g.alerts || []).map((a) => a.alert_id),
-        ].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const base = filterGroupsIgnoringVerdict(groups, bucket);
+    if (!v || v === 'ALL') return base;
+    return base.filter((g) => normalizeGroupVerdict(g) === v);
   }
 
   function applyPromoteResult(res, targetWs, isBatch24h) {
@@ -2941,11 +3320,11 @@
     });
     if (res.snapshot) {
       if (isBatch24h) {
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         triageState.batch24h.selectedGroupIds.clear();
         renderBatch24hView();
       } else {
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         triageState.selectedGroupIds.clear();
         renderTriageView();
       }
@@ -3190,12 +3569,10 @@
     }
     if (res?.snapshot) {
       if (isBatch24h) {
-        mergeCachedAlerts(res.snapshot.groups, true);
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         renderBatch24hView();
       } else {
-        mergeCachedAlerts(res.snapshot.groups, false);
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         renderTriageView();
       }
     }
@@ -3605,19 +3982,17 @@
     const c = snap?.counts || {};
     const ws = snap?.workerStatus || {};
 
-    let tpAlerts = 0;
-    let revAlerts = 0;
-    let fpAlerts = 0;
-    for (const g of groups) {
-      const cnt = Number(g.alert_count || g.alerts?.length || 0);
-      if (g.verdict === 'TRUE_POSITIVE') tpAlerts += cnt;
-      else if (g.verdict === 'FALSE_POSITIVE') fpAlerts += cnt;
-      else revAlerts += cnt;
-    }
+    const scopedStats = hasLoadedGroups(snap)
+      ? summarizeGroupsClient(filterGroupsIgnoringVerdict(groups, triageState))
+      : null;
 
-    const tpGroups = Number(c.TRUE_POSITIVE || 0);
-    const revGroups = Number(c.NEEDS_REVIEW || 0);
-    const fpGroups = Number(c.FALSE_POSITIVE || 0);
+    const tpAlerts = scopedStats ? scopedStats.tpAlerts : 0;
+    const revAlerts = scopedStats ? scopedStats.revAlerts : 0;
+    const fpAlerts = scopedStats ? scopedStats.fpAlerts : 0;
+
+    const tpGroups = scopedStats ? scopedStats.TRUE_POSITIVE : Number(c.TRUE_POSITIVE || 0);
+    const revGroups = scopedStats ? scopedStats.NEEDS_REVIEW : Number(c.NEEDS_REVIEW || 0);
+    const fpGroups = scopedStats ? scopedStats.FALSE_POSITIVE : Number(c.FALSE_POSITIVE || 0);
     const exAlerts = Number(triageState.statsData?.summary?.excludedAlerts ?? ws.lastExcludedCount ?? 0);
     const activeExRules = Number(
       triageState.statsData?.summary?.activeExclusionRules
@@ -3701,37 +4076,83 @@
       $('#ohl-latency').textContent = ws.lastDurationMs > 0 ? `${(ws.lastDurationMs / 1000).toFixed(1)}s` : '—';
     }
     const fetched = Number(ws.running ? (ws.fetchedCount || 0) : (ws.lastBatchCount ?? 0));
+    const skippedSeen = Number(ws.skippedSeenCount || 0);
     const excluded = Number(ws.running ? (ws.excludedCount || 0) : (ws.lastExcludedCount ?? 0));
     const preDirect = Number(ws.preDirectCount || 0);
     const analyzed = Number(ws.running ? (ws.analyzedCount || 0) : (ws.lastAnalyzedCount ?? 0));
     const preDropped = Number(ws.preDroppedCount || 0);
-    const maxVal = Math.max(1, fetched, excluded, preDirect, analyzed, preDropped);
+    const laneActive = Boolean(ws.laneRoutingActive ?? triageState.config?.laneRouting?.enabled);
+    const psEnabled = Boolean(triageState.config?.preScoring?.enabled);
+    const embEnabled = Boolean(triageState.config?.preScoring?.embeddingDedupEnabled);
+    const divA = Number(ws.divertedACount || 0);
+    const divB = Number(ws.divertedBCount || 0);
+    const l1 = Number(ws.lane1Count || 0);
+    const l2 = Number(ws.lane2Count || 0);
+    const l3 = Number(ws.lane3Count || 0);
+    const l4 = Number(ws.lane4Count || 0);
+    const lGroups = Number(ws.laneGroupsCount || 0);
+    const laneAlertTotal = l1 + l2 + l3 + l4;
+    const dedupSaved = Number(ws.embeddingDedupSaved || 0);
+
+    const rows = [
+      { label: 'Fetched', val: fetched, cls: 'is-fetched' },
+    ];
+    if (skippedSeen > 0) {
+      rows.push({ label: 'Duplikat', val: skippedSeen, cls: 'is-seen' });
+    }
+    rows.push({ label: 'Excluded', val: excluded, cls: 'is-excluded' });
+    if (laneActive || divA > 0 || divB > 0) {
+      rows.push({ label: 'Dialihkan A', val: divA, cls: 'is-diverted-a' });
+      rows.push({ label: 'Dialihkan B', val: divB, cls: 'is-diverted-b' });
+    }
+    if (psEnabled || laneActive || preDirect > 0) {
+      rows.push({
+        label: laneActive && !psEnabled ? 'Lolos Otomatis' : 'Bypass LLM',
+        val: preDirect,
+        cls: 'is-direct',
+      });
+    }
+    rows.push({ label: 'AI Analyzed', val: analyzed, cls: 'is-analyzed' });
+    if (psEnabled || preDropped > 0) {
+      rows.push({ label: 'Pre-Skip', val: preDropped, cls: 'is-dropped' });
+    }
+    if (embEnabled || dedupSaved > 0) {
+      rows.push({ label: 'Dedup', val: dedupSaved, cls: 'is-dedup' });
+    }
+
+    const hasLaneData = laneActive || (l1 + l2 + l3 + l4) > 0;
+    const laneRows = hasLaneData
+      ? [
+          { label: 'J1 High/Crit', val: l1, cls: 'is-lane-1' },
+          { label: 'J2 Web Vol', val: l2, cls: 'is-lane-2' },
+          { label: 'J3 Host', val: l3, cls: 'is-lane-3' },
+          { label: 'J4 Serangan', val: l4, cls: 'is-lane-4' },
+        ]
+      : [];
+
+    const maxVal = Math.max(1, ...rows.map((r) => r.val), ...laneRows.map((r) => r.val));
+    const renderBarRow = (row) => `
+      <div class="ollama-bar-row">
+        <span class="ollama-bar-label">${row.label}</span>
+        <div class="ollama-bar-track"><div class="ollama-bar-fill ${row.cls}" style="transform:scaleX(${(row.val / maxVal).toFixed(3)})"></div></div>
+        <span class="ollama-bar-val">${row.val}</span>
+      </div>
+    `;
     if ($('#ohl-bars')) {
-      const rows = [
-        { label: 'Fetched', val: fetched, cls: 'is-fetched' },
-        { label: 'Excluded', val: excluded, cls: 'is-excluded' },
-        { label: 'Bypass LLM', val: preDirect, cls: 'is-direct' },
-        { label: 'AI Analyzed', val: analyzed, cls: 'is-analyzed' },
-        { label: 'Pre-Skip', val: preDropped, cls: 'is-dropped' },
-      ];
-      $('#ohl-bars').innerHTML = rows.map((row) => `
-        <div class="ollama-bar-row">
-          <span class="ollama-bar-label">${row.label}</span>
-          <div class="ollama-bar-track"><div class="ollama-bar-fill ${row.cls}" style="transform:scaleX(${(row.val / maxVal).toFixed(3)})"></div></div>
-          <span class="ollama-bar-val">${row.val}</span>
-        </div>
-      `).join('');
+      const dividerHtml = laneRows.length ? '<div class="ollama-bars-divider" role="separator"></div>' : '';
+      $('#ohl-bars').innerHTML = rows.map(renderBarRow).join('') + dividerHtml + laneRows.map(renderBarRow).join('');
     }
     if ($('#ohl-batch-meta')) {
       const doneChunks = Number(ws.processedChunks || 0);
       const totalChunks = Number(ws.totalChunks || 0);
       const tenantSuffix = ws.activeTenant ? ` · ${ws.activeTenant}` : '';
+      const grpSuffix = lGroups > 0 ? ` · ${lGroups} grup (${laneAlertTotal} alert)` : '';
       if (ws.running) {
-        $('#ohl-batch-meta').textContent = `Batch aktif: ${doneChunks}/${totalChunks}${tenantSuffix}`;
+        $('#ohl-batch-meta').textContent = `Batch aktif: ${doneChunks}/${totalChunks}${tenantSuffix}${grpSuffix}`;
       } else {
         $('#ohl-batch-meta').textContent = totalChunks > 0
-          ? `Batch terakhir: ${doneChunks}/${totalChunks}`
-          : 'Siap · belum ada batch';
+          ? `Batch terakhir: ${doneChunks}/${totalChunks}${grpSuffix}`
+          : (lGroups > 0 ? `Siklus terakhir · ${lGroups} grup (${laneAlertTotal} alert kandidat)` : 'Siap · belum ada batch');
       }
     }
   }
@@ -3831,15 +4252,39 @@
   }
 
   function renderPreScoreChipHtml(g) {
-    if (g?.pre_score == null) return '';
-    const s = Number(g.pre_score);
-    const scoreTxt = s >= 0 ? `+${s}` : String(s);
-    const routeTxt = g.pre_score_route === 'direct_select' ? 'Bypass LLM' : 'Zona Abu-abu';
-    const sigs = Array.isArray(g.score_signals) && g.score_signals.length
-      ? g.score_signals.map((sig) => `${sig.label}: ${sig.weight >= 0 ? '+' : ''}${sig.weight} (${sig.detail})`).join(' · ')
-      : '';
-    const cls = g.pre_score_route === 'direct_select' ? 'verdict-tp' : 'mode-reporting';
-    return `<span class="chip ${cls}" title="${B.esc(sigs)}">Skor ${B.esc(scoreTxt)} · ${B.esc(routeTxt)}</span>`;
+    const chips = [];
+    if (g?.lane) {
+      const laneNames = {
+        lane_1: 'Jalur 1 · High/Crit',
+        lane_2: 'Jalur 2 · Web Vol',
+        lane_3: 'Jalur 3 · Host',
+        lane_4: 'Jalur 4 · Serangan',
+      };
+      const laneTitleParts = [];
+      if (g.lane_group_key) laneTitleParts.push(`Grup: ${g.lane_group_key}`);
+      if (g.unique_values?.length) laneTitleParts.push(`Nilai: ${g.unique_values.slice(0, 5).join(', ')}`);
+      chips.push(`<span class="chip mode-reporting" title="${B.esc(laneTitleParts.join(' · '))}">${B.esc(laneNames[g.lane] || g.lane)}</span>`);
+    }
+    if (g?.pre_score_route === 'lane_auto_pass') {
+      chips.push('<span class="chip verdict-tp">Lolos Otomatis</span>');
+    }
+    if (g?.ip_also_in_lane4) {
+      chips.push('<span class="chip verdict-review" title="Source IP juga aktif pada Jalur 4 dalam 24 jam">IP di Jalur 4 (24j)</span>');
+    }
+    if (Array.isArray(g?.dpkg_same_hour) && g.dpkg_same_hour.length > 0) {
+      chips.push(`<span class="chip mode-reporting" title="${B.esc(g.dpkg_same_hour.join(', '))}">dpkg (${g.dpkg_same_hour.length} paket)</span>`);
+    }
+    if (g?.pre_score != null) {
+      const s = Number(g.pre_score);
+      const scoreTxt = s >= 0 ? `+${s}` : String(s);
+      const routeTxt = g.pre_score_route === 'direct_select' ? 'Bypass LLM' : 'Zona Abu-abu';
+      const sigs = Array.isArray(g.score_signals) && g.score_signals.length
+        ? g.score_signals.map((sig) => `${sig.label}: ${sig.weight >= 0 ? '+' : ''}${sig.weight} (${sig.detail})`).join(' · ')
+        : '';
+      const cls = g.pre_score_route === 'direct_select' ? 'verdict-tp' : 'mode-reporting';
+      chips.push(`<span class="chip ${cls}" title="${B.esc(sigs)}">Skor ${B.esc(scoreTxt)} · ${B.esc(routeTxt)}</span>`);
+    }
+    return chips.join(' ');
   }
 
   function renderTriageDrawer() {
@@ -4188,6 +4633,12 @@
       bucket.tenantFilter = tenant;
       triageState.tenantFilter = tenant;
     }
+    const lane = (params.get('lane') || '').trim().toLowerCase();
+    if (['lane_1', 'lane_2', 'lane_3', 'lane_4', '__none__'].includes(lane)) {
+      bucket.laneFilter = lane;
+      if (isB24 && $('#b24-lane-filter')) $('#b24-lane-filter').value = lane;
+      if (!isB24 && $('#trg-lane-filter')) $('#trg-lane-filter').value = lane;
+    }
     const q = params.get('q');
     if (q !== null) {
       bucket.search = q;
@@ -4206,6 +4657,7 @@
     const params = new URLSearchParams();
     if (bucket.verdictFilter && bucket.verdictFilter !== 'TRUE_POSITIVE') params.set('verdict', bucket.verdictFilter);
     if (bucket.tenantFilter) params.set('tenant', bucket.tenantFilter);
+    if (bucket.laneFilter) params.set('lane', bucket.laneFilter);
     if (bucket.search && bucket.search.trim()) params.set('q', bucket.search.trim());
     if (bucket.page > 1) params.set('page', String(bucket.page));
     const qs = params.toString();
@@ -4240,6 +4692,7 @@
     });
 
     const allGroups = snap?.groups || [];
+    syncLaneFilterSelect($('#trg-lane-filter'), allGroups, triageState);
     reconcileSelectionMaps(allGroups, triageState.selectedGroupIds, triageState.selectedSubAlertsByGroup);
     updateMergeBarFor(allGroups, triageState.selectedGroupIds, $('#trg-merge-bar'), $('#btn-triage-merge'), $('#trg-merge-msg'));
     if (mergeOnly === true) return;
@@ -4359,7 +4812,7 @@
       triageState.config.aiEnabled = snap.aiEnabled;
     }
     updateWorkerButtonsUi();
-    updateVerdictCounts('b24', snap, '#tab-triage-24h-count');
+    updateVerdictCounts('b24', snap, '#tab-triage-24h-count', bucket);
     renderBatch24hProgress(snap?.job);
     ensureBatch24hProgressTimer();
     syncDrawerIfOpen();
@@ -4371,6 +4824,7 @@
     });
 
     const allGroups = snap?.groups || [];
+    syncLaneFilterSelect($('#b24-lane-filter'), allGroups, bucket);
     reconcileSelectionMaps(allGroups, bucket.selectedGroupIds, bucket.selectedSubAlertsByGroup);
     updateMergeBarFor(allGroups, bucket.selectedGroupIds, $('#b24-merge-bar'), $('#btn-b24-merge'), $('#b24-merge-msg'));
     if (mergeOnly === true) return;
@@ -4396,9 +4850,11 @@
   function applyOverview(ov) {
     if (!ov) return;
     triageState.overview = ov;
+    let shouldRefreshQueue = false;
     if (!triageState.snapshot) {
       triageState.snapshot = {
         groups: [],
+        _groupsLoaded: false,
         counts: ov.counts || {},
         tenants: ov.tenants || [],
         workerEnabled: ov.workerEnabled,
@@ -4408,7 +4864,19 @@
         exclusionRulesCount: ov.exclusionRulesCount || 0,
       };
     } else {
-      triageState.snapshot.counts = ov.counts || triageState.snapshot.counts;
+      const groupsWereLoaded = Boolean(triageState.snapshot._groupsLoaded);
+      const loadedLen = (triageState.snapshot.groups || []).length;
+      const ovTotal = Number(ov.counts?.total ?? loadedLen);
+      if (!groupsWereLoaded) {
+        triageState.snapshot.counts = ov.counts || triageState.snapshot.counts;
+      } else if (typeof ov.counts?.total === 'number' && ovTotal !== loadedLen) {
+        if (!$('#view-triage')?.hidden) {
+          shouldRefreshQueue = true;
+        } else {
+          triageState.snapshot._groupsLoaded = false;
+          triageState.snapshot.counts = ov.counts || triageState.snapshot.counts;
+        }
+      }
       triageState.snapshot.tenants = ov.tenants || triageState.snapshot.tenants;
       triageState.snapshot.workerEnabled = ov.workerEnabled;
       triageState.snapshot.aiEnabled = ov.aiEnabled;
@@ -4419,6 +4887,7 @@
     if (!triageState.batch24h.snapshot) {
       triageState.batch24h.snapshot = {
         groups: [],
+        _groupsLoaded: false,
         counts: ov.batch24hCounts || {},
         tenants: ov.tenants || [],
         job: {
@@ -4434,6 +4903,9 @@
     if ($('#tab-triage-evaluations-count')) $('#tab-triage-evaluations-count').textContent = String(ov.evaluationsCount ?? 0);
     renderSidebarTenants();
     updateWorkerButtonsUi();
+    if (shouldRefreshQueue) {
+      fetchTriageQueue(true);
+    }
   }
 
   async function fetchOverview(silent = false) {
@@ -4453,8 +4925,7 @@
     }
     try {
       const snap = await B.apiFetch('/api/triage/batch24h?compact=1');
-      mergeCachedAlerts(snap?.groups, true);
-      triageState.batch24h.snapshot = snap;
+      setQueueSnapshot(snap, true);
       renderBatch24hView();
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat data Tarik 24 Jam', body: err.message });
@@ -4471,8 +4942,7 @@
     }
     try {
       const snap = await B.apiFetch('/api/triage/queue?compact=1');
-      mergeCachedAlerts(snap?.groups, false);
-      triageState.snapshot = snap;
+      setQueueSnapshot(snap, false);
       renderTriageView();
     } catch (err) {
       if (!silent) B.toast({ type: 'error', title: 'Gagal memuat antrean triage', body: err.message });
@@ -4658,14 +5128,18 @@
     params.set('size', String(parseNonNegInt($('#live-size')?.value, 500)));
 
     if (range === 'custom') {
-      const rawFrom = $('#live-from')?.value || '';
-      const rawTo = $('#live-to')?.value || '';
-      if (!rawFrom && !rawTo) {
+      const fromIso = readWibPickerIso('live-from', false);
+      const toIso = readWibPickerIso('live-to', true);
+      if (!fromIso && !toIso) {
         if (!silent) B.toast({ type: 'error', title: 'Rentang waktu kosong', body: 'Isi minimal waktu Dari atau Sampai untuk Live Wazuh.' });
         return;
       }
-      if (rawFrom) params.set('from', new Date(rawFrom).toISOString());
-      if (rawTo) params.set('to', new Date(rawTo).toISOString());
+      if (fromIso && toIso && fromIso > toIso) {
+        if (!silent) B.toast({ type: 'error', title: 'Rentang waktu tidak valid', body: 'Waktu Dari tidak boleh lebih besar daripada waktu Sampai.' });
+        return;
+      }
+      if (fromIso) params.set('from', fromIso);
+      if (toIso) params.set('to', toIso);
     }
 
     try {
@@ -4862,8 +5336,7 @@
         try {
           const prevY = window.scrollY;
           const nextSnap = JSON.parse(ev.data);
-          mergeCachedAlerts(nextSnap?.groups, false);
-          triageState.snapshot = nextSnap;
+          setQueueSnapshot(nextSnap, false);
           renderTriageView();
           refreshInspectorIfOpen();
           if (!$('#view-triage-stats')?.hidden) fetchTriageStats(true);
@@ -4874,8 +5347,7 @@
         try {
           const prevY = window.scrollY;
           const nextSnap = JSON.parse(ev.data);
-          mergeCachedAlerts(nextSnap?.groups, true);
-          triageState.batch24h.snapshot = nextSnap;
+          setQueueSnapshot(nextSnap, true);
           renderBatch24hView();
           refreshInspectorIfOpen();
           requestAnimationFrame(() => window.scrollTo(0, prevY));
@@ -4908,7 +5380,7 @@
 
   function syncSseForView(view) {
     let targetScope = null;
-    if (view === 'triage') targetScope = 'triage';
+    if (view === 'triage' || view === 'triage-monitor') targetScope = 'triage';
     else if (view === 'triage-24h') targetScope = 'batch24h';
     else if (view === 'triage-inspector') {
       if (triageState.inspector.source === 'queue') targetScope = 'triage';
@@ -4928,6 +5400,10 @@
 
   function bindEvents() {
     $('#tab-triage')?.addEventListener('click', () => B.switchView('triage'));
+    $('#tab-triage-monitor')?.addEventListener('click', () => B.switchView('triage-monitor'));
+    $('#btn-monitor-refresh')?.addEventListener('click', () => {
+      Promise.all([fetchTriageQueue(false), fetchTriageStats(true)]);
+    });
     $('#tab-triage-24h')?.addEventListener('click', () => B.switchView('triage-24h'));
     $('#tab-live-feed')?.addEventListener('click', () => B.switchView('live-feed'));
     $('#tab-triage-history')?.addEventListener('click', () => B.switchView('triage-history'));
@@ -4947,11 +5423,18 @@
     });
     $('#btn-ps-res-open-settings')?.addEventListener('click', () => {
       B.switchView('settings');
-      switchSettingsSubTab('prescoring');
+      const useLanes = Boolean(triageState.config?.laneRouting?.enabled) && !triageState.config?.preScoring?.enabled;
+      switchSettingsSubTab(useLanes ? 'lanes' : 'prescoring');
     });
     $('#btn-ps-res-refresh')?.addEventListener('click', async () => {
       await Promise.all([fetchTriageQueue(false), fetchTriageStats(false)]);
       renderPreScoringResultsPage();
+    });
+    $('#btn-ps-export-diva')?.addEventListener('click', () => {
+      downloadDivertedExport('diverted_a', 'providence-vulnerability-report.json');
+    });
+    $('#btn-ps-export-divb')?.addEventListener('click', () => {
+      downloadDivertedExport('diverted_b', 'providence-agent-health-notifications.json');
     });
     $('#tab-triage-evaluations')?.addEventListener('click', () => B.switchView('triage-evaluations'));
     $('#btn-eval-refresh')?.addEventListener('click', () => fetchEvaluations(false));
@@ -5040,8 +5523,10 @@
     $('#btn-empty-reset-filter')?.addEventListener('click', () => {
       triageState.verdictFilter = 'ALL';
       triageState.tenantFilter = '';
+      triageState.laneFilter = '';
       triageState.search = '';
       triageState.page = 1;
+      if ($('#trg-lane-filter')) $('#trg-lane-filter').value = '';
       if ($('#trg-search')) $('#trg-search').value = '';
       if ($('#global-search')) $('#global-search').value = '';
       if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = '';
@@ -5052,8 +5537,10 @@
       triageState.batch24h.verdictFilter = 'ALL';
       triageState.batch24h.tenantFilter = '';
       triageState.tenantFilter = '';
+      triageState.batch24h.laneFilter = '';
       triageState.batch24h.search = '';
       triageState.batch24h.page = 1;
+      if ($('#b24-lane-filter')) $('#b24-lane-filter').value = '';
       if ($('#b24-search')) $('#b24-search').value = '';
       if ($('#global-search')) $('#global-search').value = '';
       if ($('#sidebar-tenant-select')) $('#sidebar-tenant-select').value = '';
@@ -5153,10 +5640,10 @@
           body: JSON.stringify({ groupIds: [gid] }),
         });
         if (isB24) {
-          triageState.batch24h.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, true);
           renderBatch24hView();
         } else {
-          triageState.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, false);
           renderTriageView();
         }
         closeTriageDrawer();
@@ -5178,8 +5665,36 @@
     $('#set-mode-diptera')?.addEventListener('click', () => switchSettingsSubTab('diptera'));
     $('#set-mode-ipintel')?.addEventListener('click', () => switchSettingsSubTab('ipintel'));
     $('#set-mode-prescoring')?.addEventListener('click', () => switchSettingsSubTab('prescoring'));
+    $('#set-mode-lanes')?.addEventListener('click', () => switchSettingsSubTab('lanes'));
+    $('#set-mode-misp')?.addEventListener('click', () => switchSettingsSubTab('misp'));
+    $('#set-mode-dedup')?.addEventListener('click', () => switchSettingsSubTab('dedup'));
     $('#btn-test-misp')?.addEventListener('click', testMisp);
-    $('#btn-save-ps-cfg')?.addEventListener('click', savePreScoringConfig);
+    $('#btn-save-ps-cfg')?.addEventListener('click', (e) => savePreScoringConfig(e.currentTarget));
+    $('#btn-reset-lanes-defaults')?.addEventListener('click', () => {
+      const def = triageState.config?.laneRoutingDefaults;
+      if (!def) {
+        B.toast({ type: 'error', title: 'Default routing belum tersedia', body: 'Muat ulang konfigurasi terlebih dahulu.' });
+        return;
+      }
+      const joinList = (arr) => Array.isArray(arr) ? arr.join(', ') : '';
+      if ($('#trg-lr-divert-a')) $('#trg-lr-divert-a').value = joinList(def.divertVulnRuleIds);
+      if ($('#trg-lr-divert-b')) $('#trg-lr-divert-b').value = joinList(def.divertAgentHealthRuleIds);
+      if ($('#trg-lr-lane2')) $('#trg-lr-lane2').value = joinList(def.lane2WebVolumeRuleIds);
+      if ($('#trg-lr-lane3')) $('#trg-lr-lane3').value = joinList(def.lane3HostContextRuleIds);
+      if ($('#trg-lr-dpkg')) $('#trg-lr-dpkg').value = joinList(def.dpkgRuleIds);
+      if ($('#trg-lr-lane4')) $('#trg-lr-lane4').value = joinList(def.lane4AttackRuleIds);
+      if ($('#trg-lr-official-noise')) $('#trg-lr-official-noise').value = joinList(def.officialNoiseRuleIds);
+      if ($('#trg-lr-always-report')) $('#trg-lr-always-report').value = joinList(def.alwaysReportRuleIds);
+      setSettingsDirty(true);
+      B.toast({
+        type: 'info',
+        title: 'Default rekomendasi dimuat ke form',
+        body: 'Anda masih bisa mengedit ID secara bebas, lalu klik Simpan Routing Jalur untuk menerapkan.',
+      });
+    });
+    $('#btn-save-lanes-cfg')?.addEventListener('click', (e) => savePreScoringConfig(e.currentTarget));
+    $('#btn-save-misp-cfg')?.addEventListener('click', (e) => savePreScoringConfig(e.currentTarget));
+    $('#btn-save-dedup-cfg')?.addEventListener('click', (e) => savePreScoringConfig(e.currentTarget));
     $('#btn-save-diptera-cfg')?.addEventListener('click', saveDipteraConfig);
     $('#trg-ipintel-mode')?.addEventListener('change', (e) => syncIpIntelModeUi(e.target.value));
     $('#btn-test-ipintel')?.addEventListener('click', testIpIntel);
@@ -5226,6 +5741,39 @@
       }
     });
 
+    populateWibTimeSelects();
+
+    document.querySelectorAll('[data-wib-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.wibTarget || '';
+        const preset = btn.dataset.wibPreset || '';
+        if (!target) return;
+        if (preset === 'end') setWibNowMode(target, false);
+        const dateEl = $(`#${target}-date`);
+        if (dateEl && !dateEl.value) {
+          const pairedFrom = target.endsWith('-to') ? $(`#${target.replace(/-to$/, '-from')}-date`)?.value : '';
+          dateEl.value = pairedFrom || getWibParts(new Date()).date;
+        }
+        const hEl = $(`#${target}-hour`);
+        const mEl = $(`#${target}-min`);
+        if (preset === 'start') {
+          if (hEl) hEl.value = '00';
+          if (mEl) mEl.value = '00';
+        } else if (preset === 'end') {
+          if (hEl) hEl.value = '23';
+          if (mEl) mEl.value = '59';
+        }
+      });
+    });
+
+    document.querySelectorAll('[data-wib-now]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.wibNow || '';
+        if (!target) return;
+        setWibNowMode(target, !isWibNowMode(target));
+      });
+    });
+
     // Triage Queue Toolbar
     $('#trg-poll-range')?.addEventListener('change', (e) => {
       const customBar = $('#trg-custom-range-bar');
@@ -5234,8 +5782,8 @@
       if (isCustom) {
         const now = new Date();
         const oneHourAgo = new Date(now.getTime() - 3600 * 1000);
-        if ($('#trg-poll-from') && !$('#trg-poll-from').value) $('#trg-poll-from').value = toLocalDatetimeValue(oneHourAgo);
-        if ($('#trg-poll-to') && !$('#trg-poll-to').value) $('#trg-poll-to').value = toLocalDatetimeValue(now);
+        if (!hasWibPickerValue('trg-poll-from')) setWibPickerDate('trg-poll-from', oneHourAgo);
+        if (!hasWibPickerValue('trg-poll-to') && !isWibNowMode('trg-poll-to')) setWibNowMode('trg-poll-to', true);
       }
     });
 
@@ -5258,8 +5806,7 @@
           body: JSON.stringify({ action: 'cancel' }),
         });
         if (res.snapshot) {
-          mergeCachedAlerts(res.snapshot.groups, false);
-          triageState.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, false);
         }
         renderTriageView();
         B.toast({
@@ -5290,14 +5837,18 @@
       pollBody.size = parseNonNegInt($('#trg-poll-size')?.value, triageState.config?.wazuh?.defaultFetchSize ?? 0);
 
       if (range === 'custom') {
-        const rawFrom = $('#trg-poll-from')?.value || '';
-        const rawTo = $('#trg-poll-to')?.value || '';
-        if (!rawFrom && !rawTo) {
+        const fromIso = readWibPickerIso('trg-poll-from', false);
+        const toIso = readWibPickerIso('trg-poll-to', true);
+        if (!fromIso && !toIso) {
           B.toast({ type: 'error', title: 'Rentang waktu kosong', body: 'Isi minimal waktu Dari atau Sampai untuk menarik alert.' });
           return;
         }
-        if (rawFrom) pollBody.from = new Date(rawFrom).toISOString();
-        if (rawTo) pollBody.to = new Date(rawTo).toISOString();
+        if (fromIso && toIso && fromIso > toIso) {
+          B.toast({ type: 'error', title: 'Rentang waktu tidak valid', body: 'Waktu Dari tidak boleh lebih besar daripada waktu Sampai.' });
+          return;
+        }
+        if (fromIso) pollBody.from = fromIso;
+        if (toIso) pollBody.to = toIso;
       }
 
       if (btn) btn.disabled = true;
@@ -5313,15 +5864,13 @@
           B.toast({ type: 'info', title: 'Wazuh URL belum diatur', body: 'Isi konfigurasi Wazuh Indexer di Pengaturan → Wazuh Indexer.' });
         } else if (res.aborted || res.cancelled) {
           if (res.snapshot) {
-            mergeCachedAlerts(res.snapshot.groups, false);
-            triageState.snapshot = res.snapshot;
+            setQueueSnapshot(res.snapshot, false);
           }
           renderTriageView();
           B.toast({ type: 'info', title: 'AI Triage dibatalkan' });
         } else {
           if (res.snapshot) {
-            mergeCachedAlerts(res.snapshot.groups, false);
-            triageState.snapshot = res.snapshot;
+            setQueueSnapshot(res.snapshot, false);
           }
           renderTriageView();
           B.toast({
@@ -5348,7 +5897,7 @@
           body: JSON.stringify({ action: enabled ? 'pause' : 'start' }),
         });
         if (res.config) triageState.config = res.config;
-        if (res.snapshot) triageState.snapshot = res.snapshot;
+        if (res.snapshot) setQueueSnapshot(res.snapshot, false);
         renderTriageView();
         B.toast({
           type: 'info',
@@ -5371,7 +5920,7 @@
           body: JSON.stringify({ action: aiEnabled ? 'ai_off' : 'ai_on' }),
         });
         if (res.config) triageState.config = res.config;
-        if (res.snapshot) triageState.snapshot = res.snapshot;
+        if (res.snapshot) setQueueSnapshot(res.snapshot, false);
         updateWorkerButtonsUi();
         B.toast({
           type: 'info',
@@ -5399,8 +5948,7 @@
         });
         if (res.config) triageState.config = res.config;
         if (res.snapshot) {
-          mergeCachedAlerts(res.snapshot.groups, false);
-          triageState.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, false);
         }
         renderTriageView();
         if (res.aborted || res.cancelled) {
@@ -5444,14 +5992,12 @@
         if (res.config) triageState.config = res.config;
         if (source === 'batch24h') {
           if (res.snapshot) {
-            mergeCachedAlerts(res.snapshot.groups, true);
-            triageState.batch24h.snapshot = res.snapshot;
+            setQueueSnapshot(res.snapshot, true);
           }
           renderBatch24hView();
         } else {
           if (res.snapshot) {
-            mergeCachedAlerts(res.snapshot.groups, false);
-            triageState.snapshot = res.snapshot;
+            setQueueSnapshot(res.snapshot, false);
           }
           renderTriageView();
         }
@@ -5480,7 +6026,7 @@
           method: 'POST',
           body: JSON.stringify({ verdict: 'FALSE_POSITIVE' }),
         });
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         renderTriageView();
         B.toast({ type: 'info', title: `${res.dismissedGroups} grup False Positive dihapus` });
       } catch (err) {
@@ -5494,7 +6040,7 @@
           method: 'POST',
           body: JSON.stringify({}),
         });
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         triageState.selectedGroupIds.clear();
         triageState.selectedSubAlertsByGroup.clear();
         renderTriageView();
@@ -5510,7 +6056,7 @@
           method: 'POST',
           body: JSON.stringify({ clearState: true, includeHistory: false }),
         });
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         triageState.selectedGroupIds.clear();
         triageState.expandedGroupIds.clear();
         triageState.selectedSubAlertsByGroup.clear();
@@ -5532,7 +6078,7 @@
           body: JSON.stringify({ clearState: false, includeHistory: true }),
         });
         if (res.snapshot) {
-          triageState.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, false);
           updateSidebarBadges(res.snapshot);
         }
         await fetchTriageHistory(true);
@@ -5579,11 +6125,19 @@
         renderExclusionsPage();
       } else if (!$('#view-triage-prescoring')?.hidden) {
         renderPreScoringResultsPage();
+      } else if (!$('#view-triage-monitor')?.hidden) {
+        renderDashboardTelemetry();
       } else if ($('#view-triage')?.hidden) {
         B.switchView('triage');
       } else {
         renderTriageView();
       }
+    });
+
+    $('#trg-lane-filter')?.addEventListener('change', (e) => {
+      triageState.laneFilter = e.target.value || '';
+      triageState.page = 1;
+      renderTriageView();
     });
 
     $('#trg-search')?.addEventListener('input', (e) => {
@@ -5599,8 +6153,7 @@
           body: JSON.stringify({ groupIds: [...triageState.selectedGroupIds] }),
         });
         triageState.selectedGroupIds.clear();
-        mergeCachedAlerts(res.snapshot?.groups, false);
-        triageState.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, false);
         renderTriageView();
         B.toast({ type: 'success', title: 'Grup berhasil digabungkan dalam 1 tenant' });
       } catch (err) {
@@ -5616,8 +6169,8 @@
       if (isCustom) {
         const now = new Date();
         const dayAgo = new Date(now.getTime() - 24 * 3600 * 1000);
-        if ($('#b24-from') && !$('#b24-from').value) $('#b24-from').value = toLocalDatetimeValue(dayAgo);
-        if ($('#b24-to') && !$('#b24-to').value) $('#b24-to').value = toLocalDatetimeValue(now);
+        if (!hasWibPickerValue('b24-from')) setWibPickerDate('b24-from', dayAgo);
+        if (!hasWibPickerValue('b24-to') && !isWibNowMode('b24-to')) setWibNowMode('b24-to', true);
       }
     });
 
@@ -5631,14 +6184,18 @@
       };
 
       if (range === 'custom') {
-        const rawFrom = $('#b24-from')?.value || '';
-        const rawTo = $('#b24-to')?.value || '';
-        if (!rawFrom && !rawTo) {
+        const fromIso = readWibPickerIso('b24-from', false);
+        const toIso = readWibPickerIso('b24-to', true);
+        if (!fromIso && !toIso) {
           B.toast({ type: 'error', title: 'Rentang waktu kosong', body: 'Isi minimal waktu Dari atau Sampai.' });
           return;
         }
-        if (rawFrom) body.from = new Date(rawFrom).toISOString();
-        if (rawTo) body.to = new Date(rawTo).toISOString();
+        if (fromIso && toIso && fromIso > toIso) {
+          B.toast({ type: 'error', title: 'Rentang waktu tidak valid', body: 'Waktu Dari tidak boleh lebih besar daripada waktu Sampai.' });
+          return;
+        }
+        if (fromIso) body.from = fromIso;
+        if (toIso) body.to = toIso;
       }
 
       try {
@@ -5647,7 +6204,7 @@
           body: JSON.stringify(body),
         });
         if (res.snapshot) {
-          triageState.batch24h.snapshot = res.snapshot;
+          setQueueSnapshot(res.snapshot, true);
           renderBatch24hView();
         }
       } catch (err) {
@@ -5658,7 +6215,7 @@
     $('#btn-b24-cancel')?.addEventListener('click', async () => {
       try {
         const res = await B.apiFetch('/api/triage/batch24h/cancel', { method: 'POST', body: '{}' });
-        if (res.snapshot) triageState.batch24h.snapshot = res.snapshot;
+        if (res.snapshot) setQueueSnapshot(res.snapshot, true);
         renderBatch24hView();
         B.toast({ type: 'info', title: 'Penarikan 24 jam dibatalkan' });
       } catch (err) {
@@ -5672,7 +6229,7 @@
           method: 'POST',
           body: JSON.stringify({ verdict: 'FALSE_POSITIVE' }),
         });
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         renderBatch24hView();
         B.toast({ type: 'info', title: `${res.dismissedGroups} grup False Positive dihapus` });
       } catch (err) {
@@ -5683,7 +6240,7 @@
     wireDoubleConfirm($('#btn-b24-clear'), 'Klik lagi untuk Kosongkan 24 Jam', async () => {
       try {
         const res = await B.apiFetch('/api/triage/batch24h/clear', { method: 'POST', body: '{}' });
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         triageState.batch24h.selectedGroupIds.clear();
         triageState.batch24h.expandedGroupIds.clear();
         triageState.batch24h.selectedSubAlertsByGroup.clear();
@@ -5701,6 +6258,11 @@
         renderBatch24hView();
       });
     });
+    $('#b24-lane-filter')?.addEventListener('change', (e) => {
+      triageState.batch24h.laneFilter = e.target.value || '';
+      triageState.batch24h.page = 1;
+      renderBatch24hView();
+    });
     $('#b24-search')?.addEventListener('input', (e) => {
       triageState.batch24h.search = e.target.value;
       triageState.batch24h.page = 1;
@@ -5713,8 +6275,7 @@
           body: JSON.stringify({ groupIds: [...triageState.batch24h.selectedGroupIds] }),
         });
         triageState.batch24h.selectedGroupIds.clear();
-        mergeCachedAlerts(res.snapshot?.groups, true);
-        triageState.batch24h.snapshot = res.snapshot;
+        setQueueSnapshot(res.snapshot, true);
         renderBatch24hView();
         B.toast({ type: 'success', title: 'Grup 24 jam berhasil digabungkan dalam 1 tenant' });
       } catch (err) {
@@ -5751,8 +6312,8 @@
       if (isCustom) {
         const now = new Date();
         const oneHourAgo = new Date(now.getTime() - 3600 * 1000);
-        if ($('#live-from') && !$('#live-from').value) $('#live-from').value = toLocalDatetimeValue(oneHourAgo);
-        if ($('#live-to') && !$('#live-to').value) $('#live-to').value = toLocalDatetimeValue(now);
+        if (!hasWibPickerValue('live-from')) setWibPickerDate('live-from', oneHourAgo);
+        if (!hasWibPickerValue('live-to') && !isWibNowMode('live-to')) setWibNowMode('live-to', true);
         return;
       }
       if (triageState.liveData !== null || $('#live-auto-refresh')?.checked) {
@@ -6068,6 +6629,10 @@
     syncSseForView(view);
     if (view === 'triage') {
       if (!triageState.config) loadTriageConfig();
+      fetchTriageQueue(false);
+    } else if (view === 'triage-monitor') {
+      if (!triageState.config) loadTriageConfig();
+      renderDashboardTelemetry();
       fetchTriageQueue(false);
     } else if (view === 'triage-24h') {
       if (!triageState.config) loadTriageConfig();

@@ -29,15 +29,17 @@ ENV APP_NAME="Providence" \
     APP_ENV=production \
     APP_DEBUG=false \
     HOST=0.0.0.0 \
-    PORT=8788 \
+    PORT=9999 \
+    SERVER_HOST=0.0.0.0 \
+    SERVER_PORT=9999 \
     DATA_DIR=/app/data
 
 RUN mkdir -p /app/data && chown -R nobody:nogroup /app
 
 USER nobody
-EXPOSE 8788
+EXPOSE 9999
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8788/healthz || exit 1
+    CMD curl -fsS http://127.0.0.1:9999/healthz || exit 1
 
 CMD ["providence"]

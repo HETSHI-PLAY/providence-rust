@@ -257,6 +257,33 @@ impl OllamaBatchError {
             || msg.contains("econnrefused")
             || msg.contains("gagal menghubungi")
     }
+
+    pub fn is_vm_crash_or_unreachable(&self) -> bool {
+        if matches!(self.status, 503 | 504) {
+            return true;
+        }
+        let msg = self.message.to_ascii_lowercase();
+        msg.contains("gagal menghubungi")
+            || msg.contains("gagal membaca respons http")
+            || msg.contains("connection refused")
+            || msg.contains("connection reset")
+            || msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("timeout")
+            || msg.contains("timed out")
+            || msg.contains("out of memory")
+            || msg.contains("cuda")
+            || msg.contains("oom")
+            || msg.contains("runner process has terminated")
+            || msg.contains("model runner")
+            || msg.contains("service unavailable")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OllamaBatchOutcome {
+    pub results: HashMap<String, AiTriageItem>,
+    pub vm_tripped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -331,38 +358,12 @@ impl OllamaClient {
         inputs: &[String],
         timeout_sec: u64,
     ) -> Result<Vec<Vec<f32>>, String> {
+        const EMBED_CHUNK_SIZE: usize = 32;
         let clean_base = base_url.trim().trim_end_matches('/');
         let clean_model = model.trim();
         if clean_base.is_empty() || clean_model.is_empty() || inputs.is_empty() {
             return Err("Ollama embed base URL atau model kosong".into());
         }
-        let body = json!({
-            "model": clean_model,
-            "input": inputs,
-        });
-        let (status, resp_json, raw_text) = request_json(
-            &format!("{clean_base}/api/embed"),
-            reqwest::Method::POST,
-            None,
-            false,
-            timeout_sec.clamp(5, 120) * 1000,
-            Some(&body),
-        )
-        .await
-        .map_err(|err| err.message)?;
-
-        if status >= 400 {
-            return Err(format!(
-                "Ollama /api/embed HTTP {status}: {}",
-                raw_text.chars().take(180).collect::<String>()
-            ));
-        }
-        let doc = resp_json.ok_or_else(|| "Respons /api/embed bukan JSON valid".to_owned())?;
-        let arr = doc
-            .get("embeddings")
-            .and_then(Value::as_array)
-            .or_else(|| doc.get("embedding").and_then(Value::as_array))
-            .ok_or_else(|| "Field embeddings tidak ditemukan di respons /api/embed".to_owned())?;
 
         let parse_vec = |v: &Value| -> Option<Vec<f32>> {
             v.as_array().map(|nums| {
@@ -372,27 +373,67 @@ impl OllamaClient {
             })
         };
 
-        let mut out = Vec::with_capacity(inputs.len());
-        if arr.first().is_some_and(Value::is_array) {
-            for item in arr {
-                out.push(parse_vec(item).unwrap_or_default());
+        let mut all_out = Vec::with_capacity(inputs.len());
+        for chunk in inputs.chunks(EMBED_CHUNK_SIZE) {
+            let body = json!({
+                "model": clean_model,
+                "input": chunk,
+                // Immediately unload embedding model from A30 VRAM before chat model loads.
+                "keep_alive": 0,
+            });
+            let (status, resp_json, raw_text) = {
+                let _guard = self.lock.lock().await;
+                request_json(
+                    &format!("{clean_base}/api/embed"),
+                    reqwest::Method::POST,
+                    None,
+                    false,
+                    timeout_sec.clamp(5, 120) * 1000,
+                    Some(&body),
+                )
+                .await
             }
-        } else if inputs.len() == 1 {
-            out.push(
-                arr.iter()
-                    .filter_map(|x| x.as_f64().map(|f| f as f32))
-                    .collect(),
-            );
+            .map_err(|err| err.message)?;
+
+            if status >= 400 {
+                return Err(format!(
+                    "Ollama /api/embed HTTP {status}: {}",
+                    raw_text.chars().take(180).collect::<String>()
+                ));
+            }
+            let doc = resp_json.ok_or_else(|| "Respons /api/embed bukan JSON valid".to_owned())?;
+            let arr = doc
+                .get("embeddings")
+                .and_then(Value::as_array)
+                .or_else(|| doc.get("embedding").and_then(Value::as_array))
+                .ok_or_else(|| {
+                    "Field embeddings tidak ditemukan di respons /api/embed".to_owned()
+                })?;
+
+            let mut out = Vec::with_capacity(chunk.len());
+            if arr.first().is_some_and(Value::is_array) {
+                for item in arr {
+                    out.push(parse_vec(item).unwrap_or_default());
+                }
+            } else if chunk.len() == 1 {
+                out.push(
+                    arr.iter()
+                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                        .collect(),
+                );
+            }
+
+            if out.len() != chunk.len() {
+                return Err(format!(
+                    "Jumlah embedding ({}) tidak sama dengan input ({})",
+                    out.len(),
+                    chunk.len()
+                ));
+            }
+            all_out.extend(out);
         }
 
-        if out.len() != inputs.len() {
-            return Err(format!(
-                "Jumlah embedding ({}) tidak sama dengan input ({})",
-                out.len(),
-                inputs.len()
-            ));
-        }
-        Ok(out)
+        Ok(all_out)
     }
 
     async fn call_single_batch(
@@ -414,6 +455,8 @@ impl OllamaClient {
         let has_any_pre_score = candidates
             .iter()
             .any(|c| c.pre_score.is_some() || !c.score_signals.is_empty());
+        let has_any_lane = candidates.iter().any(|c| c.lane.is_some());
+        let sample_limit = if candidates.len() > 4 { 3 } else { 5 };
         let mut short_to_real = HashMap::new();
         let summary_candidates: Vec<Value> = candidates
             .iter()
@@ -423,6 +466,18 @@ impl OllamaClient {
                 short_to_real.insert(short_id.to_ascii_lowercase(), c.candidate_id.clone());
                 short_to_real.insert((idx + 1).to_string(), c.candidate_id.clone());
                 short_to_real.insert(c.candidate_id.to_ascii_lowercase(), c.candidate_id.clone());
+                let capped_samples: Vec<Value> = c
+                    .samples
+                    .iter()
+                    .take(sample_limit)
+                    .map(|s| {
+                        let mut cloned = s.clone();
+                        if cloned.full_log.chars().count() > 240 {
+                            cloned.full_log = cloned.full_log.chars().take(240).collect();
+                        }
+                        serde_json::to_value(cloned).unwrap_or(Value::Null)
+                    })
+                    .collect();
                 let mut item = json!({
                     "candidate_id": short_id,
                     "tenant": tenant,
@@ -437,7 +492,7 @@ impl OllamaClient {
                     "http_statuses": c.http_statuses,
                     "normalized_path": c.normalized_path,
                     "alert_count": c.alerts.len(),
-                    "samples": c.samples,
+                    "samples": capped_samples,
                 });
                 if let Some(obj) = item.as_object_mut() {
                     if !c.rule_groups.is_empty() {
@@ -480,6 +535,41 @@ impl OllamaClient {
                         obj.insert("score_signals".into(), json!(c.score_signals));
                     }
                 }
+                if let Some(ref lane) = c.lane
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    let jalur_num: Value = match lane.as_str() {
+                        "lane_1" => json!(1),
+                        "lane_2" => json!(2),
+                        "lane_3" => json!(3),
+                        "lane_4" => json!(4),
+                        _ => json!(lane),
+                    };
+                    obj.insert("jalur".into(), jalur_num);
+                    if let Some(ref lgk) = c.lane_group_key {
+                        obj.insert("grup_id".into(), Value::String(lgk.clone()));
+                    }
+                    if !c.rule_counts.is_empty() {
+                        obj.insert("rule_counts".into(), json!(c.rule_counts));
+                    }
+                    if !c.unique_values.is_empty() {
+                        obj.insert("unique_values".into(), json!(c.unique_values));
+                    }
+                    if !c.dpkg_same_hour.is_empty() {
+                        let dpkg_cap: Vec<String> =
+                            c.dpkg_same_hour.iter().take(15).cloned().collect();
+                        obj.insert("dpkg_jam_yang_sama".into(), json!(dpkg_cap));
+                    }
+                    if c.ip_also_in_lane4 {
+                        obj.insert("ip_juga_di_jalur_4".into(), Value::Bool(true));
+                    }
+                    if c.misp_match {
+                        obj.insert("misp_match".into(), Value::Bool(true));
+                        if !c.misp_details.is_empty() {
+                            obj.insert("misp_details".into(), json!(c.misp_details));
+                        }
+                    }
+                }
                 item
             })
             .collect();
@@ -503,6 +593,11 @@ impl OllamaClient {
         if has_any_pre_score {
             prompt_lines.push(
                 "Konteks `pre_score` dan `score_signals` tersedia: jika ada sinyal `ioc_match` (kecocokan MISP atau IP Intel Malicious), anggap sebagai indikator ancaman kuat kecuali jelas terbukti trafik sistem sah, dan cantumkan IOC pemicu di `ai_reasoning`.".to_owned(),
+            );
+        }
+        if has_any_lane {
+            prompt_lines.push(
+                "Konteks routing jalur tersedia: (1) Jalur 1 (`jalur: 1`, Level >= 12) adalah prioritas tinggi — selalu kandidat laporan, berikan konteks ancaman & dampak yang jelas di `incident_title` dan `ai_reasoning`; (2) Jalur 2 dengan `ip_juga_di_jalur_4: true` menandakan IP tersebut juga memicu sinyal serangan Jalur 4 dalam 24 jam — gunakan sebagai konteks korelasi; (3) Jalur 3 menyertakan `dpkg_jam_yang_sama` — bandingkan file yang berubah (`unique_values`) terhadap paket `dpkg` yang diinstal/di-upgrade di jam yang sama pada host tersebut untuk menilai apakah perubahan file berasal dari pembaruan paket yang sah atau perubahan mencurigakan.".to_owned(),
             );
         }
         if !existing_group_keys.is_empty() {
@@ -661,7 +756,7 @@ impl OllamaClient {
         existing_group_keys: &'a [String],
         chunk_errors: &'a mut HashMap<String, String>,
         opts: MicroBatchOptions,
-    ) -> Pin<Box<dyn Future<Output = HashMap<String, AiTriageItem>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = OllamaBatchOutcome> + Send + 'a>> {
         Box::pin(async move {
             let depth = opts.depth;
             let next_opts = MicroBatchOptions {
@@ -687,6 +782,7 @@ impl OllamaClient {
 
             match res {
                 Ok(mut by_cid) => {
+                    let mut tripped = None;
                     let missing: Vec<CandidateBucket> = candidates
                         .iter()
                         .filter(|c| !by_cid.contains_key(&c.candidate_id))
@@ -703,16 +799,20 @@ impl OllamaClient {
                                 next_opts,
                             )
                             .await;
-                        for (k, v) in recovered {
+                        for (k, v) in recovered.results {
                             by_cid.insert(k, v);
                         }
+                        tripped = recovered.vm_tripped;
                     }
-                    by_cid
+                    OllamaBatchOutcome {
+                        results: by_cid,
+                        vm_tripped: tripped,
+                    }
                 }
                 Err(mut err) => {
                     if depth == 0 && (err.is_transient() || (err.is_ai_format_error && o.use_json_schema)) {
                         if err.is_transient() {
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                         match self
                             .call_single_batch(
@@ -726,6 +826,7 @@ impl OllamaClient {
                             .await
                         {
                             Ok(mut retry_map) => {
+                                let mut tripped = None;
                                 let missing: Vec<CandidateBucket> = candidates
                                     .iter()
                                     .filter(|c| !retry_map.contains_key(&c.candidate_id))
@@ -742,11 +843,15 @@ impl OllamaClient {
                                             next_opts,
                                         )
                                         .await;
-                                    for (k, v) in recovered {
+                                    for (k, v) in recovered.results {
                                         retry_map.insert(k, v);
                                     }
+                                    tripped = recovered.vm_tripped;
                                 }
-                                return retry_map;
+                                return OllamaBatchOutcome {
+                                    results: retry_map,
+                                    vm_tripped: tripped,
+                                };
                             }
                             Err(retry_err) => {
                                 err = retry_err;
@@ -754,10 +859,21 @@ impl OllamaClient {
                         }
                     }
 
-                    if candidates.len() > 1 && (err.is_ai_format_error || err.is_transient()) {
+                    if err.is_vm_crash_or_unreachable() {
+                        record_err(candidates, &err.message, chunk_errors);
+                        return OllamaBatchOutcome {
+                            results: HashMap::new(),
+                            vm_tripped: Some(err.message),
+                        };
+                    }
+
+                    if candidates.len() > 1
+                        && depth < 2
+                        && (err.is_ai_format_error || err.is_transient())
+                    {
                         let mid = candidates.len().div_ceil(2);
                         let (left_cands, right_cands) = candidates.split_at(mid);
-                        let mut merged = self
+                        let mut left = self
                             .run_micro_batch(
                                 o,
                                 tenant,
@@ -767,6 +883,10 @@ impl OllamaClient {
                                 next_opts,
                             )
                             .await;
+                        if let Some(ref vm_err) = left.vm_tripped {
+                            record_err(right_cands, vm_err, chunk_errors);
+                            return left;
+                        }
                         let right = self
                             .run_micro_batch(
                                 o,
@@ -777,14 +897,20 @@ impl OllamaClient {
                                 next_opts,
                             )
                             .await;
-                        for (k, v) in right {
-                            merged.insert(k, v);
+                        for (k, v) in right.results {
+                            left.results.insert(k, v);
                         }
-                        return merged;
+                        if left.vm_tripped.is_none() {
+                            left.vm_tripped = right.vm_tripped;
+                        }
+                        return left;
                     }
 
                     record_err(candidates, &err.message, chunk_errors);
-                    HashMap::new()
+                    OllamaBatchOutcome {
+                        results: HashMap::new(),
+                        vm_tripped: None,
+                    }
                 }
             }
         })

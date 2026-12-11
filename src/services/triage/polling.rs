@@ -8,6 +8,7 @@ use crate::services::ip_intel_client::IpIntelClient;
 use crate::services::misp_client::{MispClient, extract_iocs_from_alert};
 use crate::services::ollama_client::{MicroBatchOptions, OllamaClient, severity_label};
 use crate::services::triage::grouping::{make_group_id, recompute_group_metadata};
+use crate::services::triage::lanes::{build_lane_auto_pass_group, utc_day_fallback};
 use crate::services::triage::models::{
     AiTriageItem, AlertWrapper, CandidateBucket, EmbeddingDedupEntry, IpIntelSummary,
     MAX_PRE_DROPPED_SAMPLE_ALERTS, PollWindow, PreDroppedEntry, ServerConfig, TriageBuckets,
@@ -83,14 +84,20 @@ pub fn build_group_from_candidate(
     } else {
         cand.normalized_path.as_str()
     };
-    let default_key = normalize_group_key(&format!("{}-{}-{}", cand.tenant, cand.rule_id, path_part), "triage-group");
+    let default_key = cand.lane_group_key.clone().unwrap_or_else(|| {
+        normalize_group_key(
+            &format!("{}-{}-{}", cand.tenant, cand.rule_id, path_part),
+            "triage-group",
+        )
+    });
     let default_title = if cand.normalized_path.is_empty() {
         cand.rule_desc.clone()
     } else {
         format!("{} ({})", cand.rule_desc, cand.normalized_path)
     };
+    let is_lane_1 = cand.lane.as_deref() == Some("lane_1");
 
-    let (verdict, unanalyzed, group_key, incident_title, ai_reasoning) = if let Some(item) = ai
+    let (mut verdict, unanalyzed, group_key, incident_title, mut ai_reasoning) = if let Some(item) = ai
         && ai_enabled
     {
         let raw_verdict = item
@@ -104,7 +111,11 @@ pub fn build_group_from_candidate(
         } else {
             "NEEDS_REVIEW".to_owned()
         };
-        let key = normalize_group_key(item.group_key.as_deref().unwrap_or(""), &default_key);
+        let key = if cand.lane_group_key.is_some() {
+            default_key.clone()
+        } else {
+            normalize_group_key(item.group_key.as_deref().unwrap_or(""), &default_key)
+        };
         let title = item
             .incident_title
             .as_deref()
@@ -138,6 +149,14 @@ pub fn build_group_from_candidate(
             reason,
         )
     };
+    if is_lane_1 {
+        verdict = "TRUE_POSITIVE".to_owned();
+        if unanalyzed && !ai_reasoning.contains("Jalur 1") {
+            ai_reasoning = format!(
+                "Jalur 1 (High/Critical >= Lv 12, selalu kandidat). {ai_reasoning}"
+            );
+        }
+    }
 
     let mut group = TriageGroup {
         group_id: make_group_id(),
@@ -169,6 +188,14 @@ pub fn build_group_from_candidate(
             .pre_score
             .and(rules_version)
             .map(ToOwned::to_owned),
+        lane: cand.lane.clone(),
+        lane_group_key: cand.lane_group_key.clone(),
+        rule_counts: cand.rule_counts.clone(),
+        unique_values: cand.unique_values.clone(),
+        dpkg_same_hour: cand.dpkg_same_hour.clone(),
+        ip_also_in_lane4: cand.ip_also_in_lane4,
+        misp_match: cand.misp_match,
+        misp_details: cand.misp_details.clone(),
         alerts: cand.alerts.clone(),
     };
     recompute_group_metadata(&mut group);
@@ -225,6 +252,46 @@ pub struct AiBatchRunOutput {
     pub dropped_alert_ids: Vec<String>,
     pub pre_dropped_entries: Vec<PreDroppedEntry>,
     pub embedding_dedup_entries: Vec<EmbeddingDedupEntry>,
+    pub auto_passed_by_day: BTreeMap<String, usize>,
+    pub llm_evaluated_by_day: BTreeMap<String, usize>,
+    pub circuit_breaker_error: Option<String>,
+}
+
+fn estimate_candidate_prompt_chars(c: &CandidateBucket) -> usize {
+    let mut total = 260usize + c.rule_desc.len() + c.normalized_path.len();
+    for s in c.samples.iter().take(5) {
+        total += 80 + s.url.len() + s.user_agent.len() + s.full_log.len().min(240);
+    }
+    for u in &c.unique_values {
+        total += u.len() + 4;
+    }
+    for p in c.dpkg_same_hour.iter().take(15) {
+        total += p.len() + 4;
+    }
+    total + c.ip_intel.len() * 180
+}
+
+fn pack_chunk_by_budget(
+    cands: &[CandidateBucket],
+    cursor: usize,
+    max_count: usize,
+    max_chars: usize,
+) -> usize {
+    if cursor >= cands.len() {
+        return cursor;
+    }
+    let limit = (cursor + max_count.max(1)).min(cands.len());
+    let mut end = cursor + 1;
+    let mut acc = estimate_candidate_prompt_chars(&cands[cursor]);
+    while end < limit {
+        let next_cost = estimate_candidate_prompt_chars(&cands[end]);
+        if acc + next_cost > max_chars {
+            break;
+        }
+        acc += next_cost;
+        end += 1;
+    }
+    end
 }
 
 pub struct TenantAiRunInput<'a> {
@@ -236,6 +303,7 @@ pub struct TenantAiRunInput<'a> {
     pub by_tenant_buckets: &'a TriageBuckets,
     pub existing_groups: &'a [TriageGroup],
     pub daily_baseline: Option<&'a BTreeMap<String, BTreeMap<String, usize>>>,
+    pub candidate_days: Option<&'a HashMap<String, String>>,
     pub cancel: Option<CancelSignal>,
 }
 
@@ -256,6 +324,7 @@ where
         by_tenant_buckets,
         existing_groups,
         daily_baseline,
+        candidate_days,
         cancel,
     } = input;
     let mut cancel_opt = cancel;
@@ -273,16 +342,27 @@ where
             dropped_alert_ids: Vec::new(),
             pre_dropped_entries: Vec::new(),
             embedding_dedup_entries: Vec::new(),
+            auto_passed_by_day: BTreeMap::new(),
+            llm_evaluated_by_day: BTreeMap::new(),
+            circuit_breaker_error: None,
         };
     }
 
-    let (init_ai_enabled, init_batch_size, init_ip_intel_cfg, init_pre_cfg, init_ollama_cfg) = {
+    let (
+        init_ai_enabled,
+        init_batch_size,
+        init_ip_intel_cfg,
+        init_pre_cfg,
+        init_lane_cfg,
+        init_ollama_cfg,
+    ) = {
         let cfg = config_lock.read().await;
         (
             force_ai || cfg.ai_enabled,
             cfg.ollama.micro_batch_size.clamp(1, 30),
             cfg.ip_intel.clone(),
             cfg.pre_scoring.clone(),
+            cfg.lane_routing.clone(),
             cfg.ollama.clone(),
         )
     };
@@ -307,12 +387,15 @@ where
                 dropped_alert_ids: Vec::new(),
                 pre_dropped_entries: Vec::new(),
                 embedding_dedup_entries: Vec::new(),
+                auto_passed_by_day: BTreeMap::new(),
+                llm_evaluated_by_day: BTreeMap::new(),
+                circuit_breaker_error: None,
             };
         }
         res = ip_intel_client.lookup_ips(&init_ip_intel_cfg, &all_ips) => res,
     };
 
-    let misp_hits = if init_pre_cfg.enabled && init_pre_cfg.misp_enabled {
+    let misp_hits = if (init_pre_cfg.enabled || init_lane_cfg.enabled) && init_pre_cfg.misp_enabled {
         let all_iocs: Vec<String> = by_tenant_buckets
             .values()
             .flat_map(|m| m.values())
@@ -334,6 +417,9 @@ where
                     dropped_alert_ids: Vec::new(),
                     pre_dropped_entries: Vec::new(),
                     embedding_dedup_entries: Vec::new(),
+                    auto_passed_by_day: BTreeMap::new(),
+                    llm_evaluated_by_day: BTreeMap::new(),
+                    circuit_breaker_error: None,
                 };
             }
             res = misp_client.lookup_iocs(&init_pre_cfg, &all_iocs) => res,
@@ -343,13 +429,17 @@ where
     };
 
     let today_key = current_utc_day_key();
+    let fallback_day = utc_day_fallback();
     let mut pre_direct_count = 0usize;
     let mut pre_dropped_count = 0usize;
     let mut embedding_dedup_saved = 0usize;
     let mut dropped_alert_ids = Vec::new();
     let mut pre_dropped_entries = Vec::new();
     let mut embedding_dedup_entries = Vec::new();
+    let mut auto_passed_by_day: BTreeMap<String, usize> = BTreeMap::new();
+    let mut llm_evaluated_by_day: BTreeMap<String, usize> = BTreeMap::new();
     let mut out_groups = Vec::new();
+    let mut embed_circuit_open = false;
 
     // Prepare sorted tenant list and per-tenant sorted candidate slices so chunks are deterministic.
     let mut tenant_work: Vec<(String, Vec<CandidateBucket>)> = Vec::new();
@@ -379,7 +469,86 @@ where
             })
             .collect();
 
-        let mut cands = if init_pre_cfg.enabled {
+        let mut cands = if init_lane_cfg.enabled {
+            let mut llm_queue = Vec::new();
+            for mut cand in enriched {
+                if !misp_hits.is_empty() {
+                    let mut details = Vec::new();
+                    for al in &cand.alerts {
+                        for ioc in extract_iocs_from_alert(&al.raw_wazuh_alert) {
+                            if let Some(hit) = misp_hits.get(&ioc) {
+                                let d = format!("MISP:{} ({})", hit.value, hit.ioc_type);
+                                if !details.contains(&d) {
+                                    details.push(d);
+                                }
+                            }
+                        }
+                    }
+                    if !details.is_empty() {
+                        cand.misp_match = true;
+                        cand.misp_details = details;
+                    }
+                }
+
+                let is_lane1 = cand.lane.as_deref() == Some("lane_1");
+                if is_lane1 {
+                    llm_queue.push(cand);
+                    continue;
+                }
+
+                let mut auto_triggers = Vec::new();
+                if cand.misp_match {
+                    auto_triggers.push(cand.misp_details.join(", "));
+                }
+                if init_lane_cfg.neuropetra_auto_pass
+                    && let Some(intel) = cand.ip_intel.iter().max_by_key(|i| {
+                        (i.has_critical_outcome, i.composite_score, i.abuse_score.unwrap_or(0))
+                    })
+                {
+                    let v_low = intel.verdict.trim().to_ascii_lowercase();
+                    let high_risk = intel.has_critical_outcome
+                        || intel.composite_score >= init_pre_cfg.ip_intel_high_threshold.clamp(1, 100)
+                        || matches!(v_low.as_str(), "malicious" | "critical" | "high");
+                    if high_risk {
+                        auto_triggers.push(format!(
+                            "Neuropetra:{} ({}, risk {})",
+                            intel.ip, intel.verdict, intel.composite_score
+                        ));
+                    }
+                }
+                let matched_always: Vec<String> = cand
+                    .rule_counts
+                    .keys()
+                    .chain(std::iter::once(&cand.rule_id))
+                    .filter(|rid| {
+                        init_lane_cfg
+                            .always_report_rule_ids
+                            .iter()
+                            .any(|ar| ar.trim().eq_ignore_ascii_case(rid.trim()))
+                    })
+                    .cloned()
+                    .collect();
+                if !matched_always.is_empty() {
+                    let mut uniq_rules = matched_always;
+                    uniq_rules.sort();
+                    uniq_rules.dedup();
+                    auto_triggers.push(format!("Daftar wajib dilaporkan (Rule {})", uniq_rules.join(", ")));
+                }
+
+                if !auto_triggers.is_empty() {
+                    pre_direct_count += cand.alerts.len();
+                    let day_key = candidate_days
+                        .and_then(|m| m.get(&cand.candidate_id))
+                        .cloned()
+                        .unwrap_or_else(|| fallback_day.clone());
+                    *auto_passed_by_day.entry(day_key).or_insert(0) += 1;
+                    out_groups.push(build_lane_auto_pass_group(&cand, &auto_triggers.join("; ")));
+                } else {
+                    llm_queue.push(cand);
+                }
+            }
+            llm_queue
+        } else if init_pre_cfg.enabled {
             let mut grey = Vec::new();
             for mut cand in enriched {
                 let dec = score_candidate(&cand, &init_pre_cfg, &misp_hits, daily_baseline, &today_key);
@@ -452,7 +621,11 @@ where
                 .then_with(|| a.candidate_id.cmp(&b.candidate_id))
         });
 
-        if init_pre_cfg.embedding_dedup_enabled && cands.len() > 1 && init_ai_enabled {
+        if init_pre_cfg.embedding_dedup_enabled
+            && cands.len() > 1
+            && init_ai_enabled
+            && !embed_circuit_open
+        {
             let texts: Vec<String> = cands.iter().map(build_embedding_text).collect();
             let emb_res = tokio::select! {
                 biased;
@@ -469,6 +642,9 @@ where
                         dropped_alert_ids: Vec::new(),
                         pre_dropped_entries: Vec::new(),
                         embedding_dedup_entries: Vec::new(),
+                        auto_passed_by_day: BTreeMap::new(),
+                        llm_evaluated_by_day: BTreeMap::new(),
+                        circuit_breaker_error: None,
                     };
                 }
                 res = ollama.embed_texts(
@@ -491,6 +667,17 @@ where
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "Embedding dedup skipped (fail-open)");
+                    let low = err.to_ascii_lowercase();
+                    if low.contains("gagal menghubungi")
+                        || low.contains("timeout")
+                        || low.contains("cuda")
+                        || low.contains("out of memory")
+                        || low.contains("runner process")
+                        || low.contains("http 503")
+                        || low.contains("http 504")
+                    {
+                        embed_circuit_open = true;
+                    }
                 }
             }
         }
@@ -561,6 +748,9 @@ where
             dropped_alert_ids,
             pre_dropped_entries,
             embedding_dedup_entries,
+            auto_passed_by_day,
+            llm_evaluated_by_day,
+            circuit_breaker_error: None,
         };
     }
 
@@ -569,6 +759,8 @@ where
         .map(|(_, cands)| cands.len().div_ceil(init_batch_size))
         .sum();
     let mut cancelled = false;
+    let mut ollama_circuit_err: Option<String> = None;
+    let mut consecutive_fail_batches: usize = 0;
     let rules_ver_opt = init_pre_cfg
         .enabled
         .then_some(init_pre_cfg.rules_version.as_str());
@@ -599,8 +791,25 @@ where
                     cfg.ip_intel.max_prompt_ips,
                 )
             };
+
+            if let Some(ref cb_err) = ollama_circuit_err {
+                for cand in &cands[cursor..] {
+                    out_groups.push(build_group_from_candidate(
+                        cand,
+                        None,
+                        true,
+                        Some(cb_err.as_str()),
+                        Some(&live_ollama_cfg.model),
+                        rules_ver_opt,
+                    ));
+                }
+                break;
+            }
+
             let chunk_size = live_ollama_cfg.micro_batch_size.clamp(1, 30);
-            let end = (cursor + chunk_size).min(cands.len());
+            let max_batch_chars =
+                ((live_ollama_cfg.num_ctx as usize).saturating_sub(2048).clamp(2048, 24_576)) * 2;
+            let end = pack_chunk_by_budget(cands, cursor, chunk_size, max_batch_chars);
             let chunk = &cands[cursor..end];
             cursor = end;
 
@@ -640,6 +849,18 @@ where
                 continue;
             }
 
+            if processed_chunks > 0 {
+                // Brief inter-batch cooling pause to let the A30 GPU free CUDA buffers safely.
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(&mut cancel_opt) => {
+                        cancelled = true;
+                        break 'tenants;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+                }
+            }
+
             on_progress(AiChunkProgress {
                 active_tenant: tenant.clone(),
                 active_model: live_ollama_cfg.model.clone(),
@@ -655,7 +876,7 @@ where
             })
             .await;
 
-            let ai_map = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
                 _ = wait_cancel(&mut cancel_opt) => {
                     cancelled = true;
@@ -680,7 +901,7 @@ where
             }
 
             for cand in chunk {
-                let ai_item = ai_map.get(&cand.candidate_id);
+                let ai_item = outcome.results.get(&cand.candidate_id);
                 let err_reason = chunk_errors.get(&cand.candidate_id).map(String::as_str);
                 let grp = build_group_from_candidate(
                     cand,
@@ -692,6 +913,11 @@ where
                 );
                 if !grp.unanalyzed {
                     analyzed_count += grp.alert_count;
+                    let day_key = candidate_days
+                        .and_then(|m| m.get(&cand.candidate_id))
+                        .cloned()
+                        .unwrap_or_else(|| fallback_day.clone());
+                    *llm_evaluated_by_day.entry(day_key).or_insert(0) += 1;
                     if !existing_keys.contains(&grp.group_key) {
                         existing_keys.push(grp.group_key.clone());
                     }
@@ -699,19 +925,42 @@ where
                 out_groups.push(grp);
             }
 
+            if let Some(vm_err) = outcome.vm_tripped {
+                ollama_circuit_err = Some(vm_err.clone());
+                tracing::warn!(error = %vm_err, "Ollama/GPU circuit breaker tripped; saving remaining candidates as Unanalyzed");
+            } else if outcome.results.is_empty() && !chunk.is_empty() {
+                consecutive_fail_batches += 1;
+                if consecutive_fail_batches >= 2 {
+                    let first_err = chunk
+                        .first()
+                        .and_then(|c| chunk_errors.get(&c.candidate_id).cloned())
+                        .unwrap_or_else(|| {
+                            "Ollama gagal menganalisis beberapa batch beruntun".to_owned()
+                        });
+                    ollama_circuit_err = Some(first_err);
+                }
+            } else {
+                consecutive_fail_batches = 0;
+            }
+
             processed_chunks += 1;
+            let prog_msg = if ollama_circuit_err.is_some() {
+                "Ollama / GPU tidak merespons — sisa grup diamankan sebagai Unanalyzed.".to_owned()
+            } else {
+                format!(
+                    "Selesai batch {}/{} untuk tenant {}.",
+                    processed_chunks,
+                    total_chunks.max(1),
+                    tenant
+                )
+            };
             on_progress(AiChunkProgress {
                 active_tenant: tenant.clone(),
                 active_model: live_ollama_cfg.model,
                 processed_chunks,
                 total_chunks,
                 analyzed_count,
-                phase_message: format!(
-                    "Selesai batch {}/{} untuk tenant {}.",
-                    processed_chunks,
-                    total_chunks.max(1),
-                    tenant
-                ),
+                phase_message: prog_msg,
             })
             .await;
         }
@@ -729,6 +978,9 @@ where
         dropped_alert_ids,
         pre_dropped_entries,
         embedding_dedup_entries,
+        auto_passed_by_day,
+        llm_evaluated_by_day,
+        circuit_breaker_error: ollama_circuit_err,
     }
 }
 

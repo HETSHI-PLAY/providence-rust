@@ -17,7 +17,7 @@ fn server(env: &Env) -> Server {
     {
         cfg.port = port;
     } else if env.get::<String>("SERVER_PORT").is_none() && cfg.port == 8000 {
-        cfg.port = 8788;
+        cfg.port = 9999;
     }
 
     cfg

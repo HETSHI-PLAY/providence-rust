@@ -93,3 +93,57 @@ pub fn current_actor_label(request: &Request) -> Option<String> {
 pub fn current_user_ref(request: &Request) -> Option<&AuthUser> {
     request.extension::<CurrentUser>().map(|c| &c.0)
 }
+
+pub fn is_request_https(request: &Request) -> bool {
+    if request
+        .header("x-forwarded-proto")
+        .and_then(|s| s.split(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if request.header("forwarded").is_some_and(|fwd| {
+        fwd.split([',', ';']).any(|part| {
+            let lower = part.trim().to_ascii_lowercase();
+            lower == "proto=https" || lower == "proto=\"https\""
+        })
+    }) {
+        return true;
+    }
+    request
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+}
+
+pub fn request_proto_and_host(request: &Request) -> Option<(&'static str, String)> {
+    let proto = if is_request_https(request) {
+        "https"
+    } else {
+        "http"
+    };
+    let raw_host = request
+        .header("x-forwarded-host")
+        .and_then(|s| s.split(',').next())
+        .or_else(|| request.header("host"))?;
+    let host = raw_host.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return None;
+    }
+    Some((proto, host.to_owned()))
+}
+
+pub fn hostname_from_host_header(host: &str) -> Option<&str> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        return trimmed.find(']').map(|end| &trimmed[..=end]);
+    }
+    trimmed.split(':').next().filter(|s| !s.is_empty())
+}

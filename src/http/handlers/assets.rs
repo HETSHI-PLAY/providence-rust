@@ -6,6 +6,7 @@ use laravel::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use serde_json::{Map, Value, json};
 
 use crate::config::ProvidenceConfig;
+use crate::http::handlers::{hostname_from_host_header, request_proto_and_host};
 use crate::services::auth_store::AuthStore;
 use crate::services::triage::TriageEngine;
 
@@ -27,6 +28,14 @@ fn text_response(status: StatusCode, content_type: &'static str, body: Vec<u8>) 
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
     resp
 }
@@ -111,8 +120,24 @@ pub async fn config_js(
     obj.insert("appName".into(), Value::String("Providence".into()));
     obj.insert("authEnabled".into(), Value::Bool(auth.auth_enabled));
     let public_url = prov.public_url.trim().trim_end_matches('/');
-    if !public_url.is_empty() {
-        obj.insert("publicUrl".into(), Value::String(public_url.to_owned()));
+    if !public_url.is_empty() && !public_url.eq_ignore_ascii_case("auto") {
+        if public_url.contains("{host}") {
+            if let Some((_, req_host)) = request_proto_and_host(&request)
+                && let Some(hostname) = hostname_from_host_header(&req_host)
+            {
+                obj.insert(
+                    "publicUrl".into(),
+                    Value::String(public_url.replace("{host}", hostname)),
+                );
+            }
+        } else {
+            obj.insert("publicUrl".into(), Value::String(public_url.to_owned()));
+        }
+    } else if let Some((proto, host)) = request_proto_and_host(&request) {
+        obj.insert(
+            "publicUrl".into(),
+            Value::String(format!("{proto}://{host}")),
+        );
     }
     let diptera_url = cfg.diptera.url.trim().trim_end_matches('/');
     if !diptera_url.is_empty() {

@@ -19,7 +19,7 @@ cp .env.example .env
 cargo run
 ```
 
-Server berjalan default pada `http://0.0.0.0:8788`.
+Server berjalan default pada `http://0.0.0.0:9999`.
 
 ### CLI Utility (`hash-credential`)
 
@@ -43,5 +43,21 @@ cargo clippy --all-targets
 cp .env.example .env
 docker compose up -d --build
 ```
+
+## Akses dari IP Private (LAN) & IP DHCP
+
+Providence siap diakses dari perangkat lain di jaringan LAN (`10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`, `100.64.x.x`, maupun `.local`) tanpa perlu mengubah konfigurasi tiap kali IP DHCP server berganti:
+
+1. **Bind semua interface (`0.0.0.0:9999`)**: Baik `cargo run` maupun `docker compose` otomatis listen di `0.0.0.0:9999` dan menampilkan `lan_urls` di log startup. Cek IP host saat ini via `hostname -I` lalu buka `http://<IP-LAN-SERVER>:9999` dari PC lain.
+2. **Bebas pindah IP (DHCP-friendly)**:
+   - Biarkan `PROVIDENCE_PUBLIC_URL` kosong (atau `auto`): `/config.js` dan handoff Diptera otomatis mengikuti header `Host` / `X-Forwarded-Host` yang sedang dipakai browser.
+   - Untuk `DIPTERA_URL`, gunakan `http://{host}:8787` (jika Diptera berjalan di mesin yang sama) atau `http://localhost:8787` (browser pada klien LAN otomatis mengganti `localhost` dengan IP server yang dibuka).
+   - Set `COOKIE_SECURE=auto` (atau `false`): login cookie tetap diterima browser lewat `http://<IP-LAN>:9999` biasa, dan otomatis memakai flag `Secure` jika nantinya diletakkan di belakang reverse proxy HTTPS.
+   - Untuk Docker (`docker-compose.yml`), `host.docker.internal` sudah diarahkan ke gateway host (`host-gateway`) agar container bisa mengakses layanan lokal host (Ollama/Neuropetra/Diptera) walau IP DHCP host berubah.
+3. **Firewall OS**: Jika port `9999` diblokir oleh firewall host, buka akses dari LAN:
+   - UFW (Ubuntu/Debian): `sudo ufw allow 9999/tcp`
+   - firewalld (RHEL/Fedora): `sudo firewall-cmd --add-port=9999/tcp --permanent && sudo firewall-cmd --reload`
+4. **Opsional mDNS (`.local`)**: Jika `avahi-daemon` aktif di server Linux, klien LAN cukup membuka `http://<hostname>.local:9999` agar tidak perlu melacak perubahan IP DHCP.
+
 
  

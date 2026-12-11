@@ -12,12 +12,26 @@
 # Vite SSR bundle
 /bootstrap/ssr
 
-# Local environment
+# Local environment & secrets
 .env
+.env.*
+!.env.example
 /.cargo/config.local.toml
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Runtime data, encrypted config keys & logs
+/data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
 
 # Local findings/documentation
 /docs/
+/docs/rules.csv
 /docs/pic/
 pic/
 DESIGN.md

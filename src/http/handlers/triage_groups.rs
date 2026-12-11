@@ -161,6 +161,22 @@ pub async fn embedding_dedup_detail(engine: Inject<Arc<TriageEngine>>, request: 
     }
 }
 
+pub async fn diverted_group_detail(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let lane = q.get("lane").cloned().unwrap_or_default();
+    let key = q.get("key").cloned().unwrap_or_default();
+    match engine.get_diverted_group_detail(&lane, &key).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn export_diverted_groups(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let lane = q.get("lane").cloned().unwrap_or_default();
+    json_ok(engine.export_diverted_groups(&lane).await)
+}
+
 pub async fn reset(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let body = match parse_json_value(&request) {
         Ok(v) => v,

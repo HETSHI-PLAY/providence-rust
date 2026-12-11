@@ -63,6 +63,7 @@ async fn main_page_and_whitelisted_assets_are_served() {
         "/",
         "/index.html",
         "/triage",
+        "/monitor",
         "/batch-24h",
         "/live",
         "/history",
@@ -81,8 +82,12 @@ async fn main_page_and_whitelisted_assets_are_served() {
         let res = app.get(path).await;
         res.assert_ok()
             .assert_header("x-content-type-options", "nosniff")
+            .assert_header("referrer-policy", "no-referrer")
+            .assert_header("permissions-policy", "camera=(), microphone=(), geolocation=()")
             .assert_header("cache-control", "no-cache");
     }
+
+    assert_eq!(app.config().section::<laravel::config::server::Server>().port, 9999);
 
     let index = app.get("/").await;
     index.assert_ok().assert_see("Providence");
@@ -335,4 +340,122 @@ async fn hash_credential_command_outputs_node_compatible_scrypt_hash() {
     assert!(out.starts_with("scrypt$"), "unexpected hash: {out}");
     assert!(verify_password("mysecret123", &out));
     assert!(!verify_password("wrongpass", &out));
+}
+
+#[laravel::test]
+async fn private_lan_cors_and_pna_headers_work_for_dhcp_ips() {
+    let dir = TempDirGuard::new("lan-cors");
+    let app = app_open(&dir);
+
+    for origin in [
+        "http://192.168.1.55:8787",
+        "http://10.20.30.40:8787",
+        "http://172.16.5.10:8787",
+        "http://100.64.1.2:8787",
+        "http://providence.local:8787",
+    ] {
+        let opts = app
+            .request(Method::OPTIONS, "/api/triage/queue")
+            .header("origin", origin)
+            .header("access-control-request-private-network", "true")
+            .await;
+        opts.assert_ok()
+            .assert_header("access-control-allow-origin", origin)
+            .assert_header("access-control-allow-credentials", "true")
+            .assert_header("vary", "Origin")
+            .assert_header("access-control-allow-private-network", "true")
+            .assert_json(json!({ "ok": true }));
+    }
+
+    let external = app
+        .request(Method::OPTIONS, "/api/triage/queue")
+        .header("origin", "https://example.com")
+        .await;
+    external
+        .assert_ok()
+        .assert_header("access-control-allow-origin", "*");
+}
+
+#[laravel::test]
+async fn config_js_auto_derives_public_url_from_request_host_for_dhcp() {
+    let dir = TempDirGuard::new("dhcp-public-url");
+    let app = create_with_data_dir(
+        &dir.path,
+        &[
+            ("AUTH_ENABLED", "false"),
+            ("PROVIDENCE_PUBLIC_URL", ""),
+            ("DIPTERA_URL", "http://{host}:8787"),
+        ],
+    );
+
+    let lan_a = app
+        .get("/config.js")
+        .header("host", "192.168.1.55:9999")
+        .await;
+    lan_a.assert_ok();
+    assert!(lan_a.text().contains("\"publicUrl\":\"http://192.168.1.55:9999\""));
+
+    let lan_b = app
+        .get("/config.js")
+        .header("host", "10.10.2.88:9999")
+        .await;
+    lan_b.assert_ok();
+    assert!(lan_b.text().contains("\"publicUrl\":\"http://10.10.2.88:9999\""));
+
+    let proxied = app
+        .get("/config.js")
+        .header("host", "127.0.0.1:9999")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "soc.internal")
+        .await;
+    proxied.assert_ok();
+    assert!(proxied.text().contains("\"publicUrl\":\"https://soc.internal\""));
+
+    assert_eq!(
+        app::services::triage::resolve_dynamic_diptera_url("http://{host}:8787", Some("10.10.2.88")),
+        "http://10.10.2.88:8787"
+    );
+    assert_eq!(
+        app::services::triage::resolve_dynamic_diptera_url(":8787", Some("192.168.1.55")),
+        "http://192.168.1.55:8787"
+    );
+}
+
+#[laravel::test]
+async fn cookie_secure_auto_adapts_between_http_lan_and_https_proxy() {
+    let dir = TempDirGuard::new("cookie-auto");
+    let app = create_with_data_dir(
+        &dir.path,
+        &[
+            ("AUTH_ENABLED", "true"),
+            ("COOKIE_SECURE", "auto"),
+            ("ADMIN_USERNAME", "admin"),
+            ("ADMIN_PASSWORD", "testpass123"),
+        ],
+    );
+
+    let http_login = app
+        .post("/api/auth/login")
+        .header("host", "192.168.1.55:9999")
+        .json(json!({ "username": "admin", "password": "testpass123" }))
+        .await;
+    http_login
+        .assert_ok()
+        .assert_header_contains("set-cookie", "providence_session=");
+    let http_cookie = http_login.header("set-cookie").unwrap_or("");
+    assert!(
+        !http_cookie.contains("; Secure"),
+        "HTTP LAN cookie must not include Secure flag: {http_cookie}"
+    );
+
+    let https_login = app
+        .post("/api/auth/login")
+        .header("host", "192.168.1.55:9999")
+        .header("x-forwarded-proto", "https")
+        .json(json!({ "username": "admin", "password": "testpass123" }))
+        .await;
+    https_login
+        .assert_ok()
+        .assert_header_contains("set-cookie", "providence_session=")
+        .assert_header_contains("set-cookie", "; Secure");
 }
