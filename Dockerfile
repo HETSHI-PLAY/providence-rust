@@ -1,17 +1,19 @@
+# syntax=docker/dockerfile:1.7
+
 # ---- Build stage ----
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && printf 'pub fn configure() {} fn main() {}\n' > src/main.rs && \
-    printf '' > src/lib.rs && \
-    cargo fetch
-
 COPY src ./src
-COPY public ./public
 COPY database ./database
-RUN cargo build --release --locked
+
+RUN --mount=type=cache,id=providence-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=providence-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=providence-cargo-target,target=/app/target \
+    cargo build --release --locked && \
+    cp /app/target/release/providence-rust /tmp/providence
 
 # ---- Runtime stage ----
 FROM debian:bookworm-slim
@@ -22,8 +24,8 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY --from=builder /app/target/release/providence-rust /usr/local/bin/providence
-COPY --from=builder /app/public ./public
+COPY --from=builder /tmp/providence /usr/local/bin/providence
+COPY public ./public
 
 ENV APP_NAME="Providence" \
     APP_ENV=production \

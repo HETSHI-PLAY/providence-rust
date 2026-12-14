@@ -9,6 +9,11 @@ services:
       POSTGRES_PASSWORD: ${PGPASSWORD:-providence_dev_change_me}
     volumes:
       - providence_pgdata:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-providence} -d ${PGDATABASE:-providence}"]
       interval: 10s
@@ -41,6 +46,11 @@ services:
       PGPASSWORD: ${PGPASSWORD:-providence_dev_change_me}
     volumes:
       - providence_data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   providence_pgdata:
