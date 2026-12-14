@@ -1262,41 +1262,8 @@
     const pdPill = $('#stat-pre-dropped-pill');
     if (pdPill) {
       const totalPd = Number(s.preDroppedAlerts || 0);
-      pdPill.textContent = `${totalPd} alert`;
+      pdPill.textContent = `${totalPd} alert di-skip`;
       pdPill.className = totalPd > 0 ? 'sync-pill' : 'sync-pill idle';
-    }
-    const pdBody = $('#stats-predrop-tbody');
-    const pdEmpty = $('#stats-predrop-empty');
-    if (pdBody && pdEmpty) {
-      pdBody.innerHTML = '';
-      const rows = Array.isArray(data.preDroppedEntries) ? data.preDroppedEntries : [];
-      if (!rows.length) {
-        pdEmpty.hidden = false;
-      } else {
-        pdEmpty.hidden = true;
-        for (const r of rows) {
-          const tr = document.createElement('tr');
-          const sigTxt = Array.isArray(r.signals) && r.signals.length
-            ? r.signals.map((sig) => `${sig.label} (${sig.weight >= 0 ? '+' : ''}${sig.weight})`).join(', ')
-            : 'Tidak ada sinyal pemicu';
-          const sampleParts = [r.sampleAgent, r.sampleIp].filter(Boolean).join(' · ') || '—';
-          const desc = r.ruleDescription ? ` · ${r.ruleDescription}` : '';
-          tr.innerHTML = `
-            <td><span class="chip mode-reporting">${B.esc(r.tenant || 'unknown')}</span></td>
-            <td><span class="mono">${B.esc(r.ruleId || '—')}</span>${B.esc(desc)}</td>
-            <td class="mono">Lv ${Number(r.maxRuleLevel || 0)}</td>
-            <td><span class="chip" title="${B.esc(sigTxt)}">Skor ${Number(r.score || 0)}</span> <span class="field-hint">${B.esc(sigTxt)}</span></td>
-            <td class="mono">${Number(r.count || 0)}</td>
-            <td class="mono">${B.esc(sampleParts)}</td>
-            <td class="mono">${r.lastSeen ? B.esc(B.fmtWib(r.lastSeen)) : '—'}</td>
-            <td><button type="button" class="btn ghost btn-xs ps-act-drop-inspect">Lihat Alert</button></td>
-          `;
-          tr.querySelector('.ps-act-drop-inspect')?.addEventListener('click', (e) => {
-            openPreDroppedInspector(r, 'triage-stats', e.currentTarget);
-          });
-          pdBody.appendChild(tr);
-        }
-      }
     }
   }
 
@@ -3048,12 +3015,18 @@
     if (!snap) return;
     const globalCounts = snap.counts || {};
     const badge = $(badgeSel);
+    const activeCount = Number(globalCounts.TRUE_POSITIVE || 0) + Number(globalCounts.NEEDS_REVIEW || 0);
+    const totalBadgeVal = String(globalCounts.total ?? (snap.groups?.length || 0));
     if (badge) {
-      const activeCount = Number(globalCounts.TRUE_POSITIVE || 0) + Number(globalCounts.NEEDS_REVIEW || 0);
-      badge.textContent = String(globalCounts.total ?? (snap.groups?.length || 0));
+      badge.textContent = totalBadgeVal;
       badge.classList.toggle('has-pending', activeCount > 0);
     }
     if (prefix === 'trg') {
+      const subBadge = $('#subtab-triage-count');
+      if (subBadge) {
+        subBadge.textContent = totalBadgeVal;
+        subBadge.classList.toggle('has-pending', activeCount > 0);
+      }
       const histBadge = $('#tab-triage-history-count');
       if (histBadge && typeof snap.historyCount === 'number') {
         histBadge.textContent = String(snap.historyCount);
@@ -3120,24 +3093,23 @@
     if (aiPill) {
       const ollamaCfg = triageState.config?.ollama || {};
       const aiConfigured = ws.ollamaConfigured ?? Boolean(String(ollamaCfg.baseUrl || '').trim() && String(ollamaCfg.model || '').trim());
-      if (!aiEnabled) {
-        aiPill.textContent = 'AI Nonaktif';
-        aiPill.className = 'sync-pill idle';
-      } else if (running && ws.aiActive) {
+      if (running && ws.aiActive && aiEnabled) {
         const suffix = ws.activeTenant
           ? ` (${ws.activeTenant})`
           : (ws.totalChunks > 0 ? ` (${ws.processedChunks || 0}/${ws.totalChunks})` : '');
         aiPill.textContent = `AI Menganalisis${suffix}`;
         aiPill.className = 'sync-pill ai-active';
+        aiPill.hidden = false;
       } else if (ws.lastError && !running) {
         aiPill.textContent = 'AI / Poll Error';
         aiPill.className = 'sync-pill error';
-      } else if (aiConfigured) {
-        aiPill.textContent = 'AI Siap';
-        aiPill.className = 'sync-pill';
-      } else {
+        aiPill.hidden = false;
+      } else if (aiEnabled && !aiConfigured) {
         aiPill.textContent = 'AI Belum Diatur';
         aiPill.className = 'sync-pill idle';
+        aiPill.hidden = false;
+      } else {
+        aiPill.hidden = true;
       }
     }
 
@@ -4632,12 +4604,18 @@
         <div class="approval-summary-box">${B.esc(g.ai_reasoning || '—')}</div>
 
         <div class="triage-card-actions">
-          <button type="button" class="btn primary btn-sm act-trg-promote">Buat Case</button>
-          <button type="button" class="btn ghost btn-sm act-trg-drawer">Quick Log</button>
-          <button type="button" class="btn ai btn-sm act-trg-eval">Nilai AI</button>
-          <button type="button" class="btn ghost btn-sm act-trg-inspect">Lihat ${g.alert_count || g.alerts?.length || 0} Alert</button>
-          <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude">Exclude</button>
-          <button type="button" class="btn danger btn-sm act-trg-dismiss">Hapus</button>
+          <button type="button" class="btn primary btn-sm act-trg-promote"
+            title="Kirim insiden ini ke Diptera untuk dibuat Case resmi">Buat Case</button>
+          <button type="button" class="btn ghost btn-sm act-trg-drawer"
+            title="Buka panel samping berisi ringkasan AI, IP Intel, dan contoh log mentah">Quick Log</button>
+          <button type="button" class="btn ai btn-sm act-trg-eval"
+            title="Beri skor &amp; koreksi prediksi AI Ollama">Nilai AI</button>
+          <button type="button" class="btn ghost btn-sm act-trg-inspect"
+            title="Periksa semua alert 1-per-1 di grup ini">Lihat ${g.alert_count || g.alerts?.length || 0} Alert</button>
+          <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude"
+            title="Abaikan insiden ini dan buat aturan Exclude agar tidak muncul lagi">Exclude</button>
+          <button type="button" class="btn danger btn-sm act-trg-dismiss"
+            title="Hapus grup ini dari antrean">Hapus</button>
           ${renderOutcomeSwitcherHtml(normalizeGroupVerdict(g))}
         </div>
       `;
@@ -5569,6 +5547,10 @@
     $('#tab-triage-prescoring')?.addEventListener('click', () => B.switchView('triage-prescoring'));
     $('#tab-triage-stats')?.addEventListener('click', () => B.switchView('triage-stats'));
     $('#btn-stats-refresh')?.addEventListener('click', () => fetchTriageStats(false));
+    $('#btn-stats-goto-prescoring')?.addEventListener('click', () => {
+      triageState.preScoreTab = 'dropped';
+      B.switchView('triage-prescoring');
+    });
     document.querySelectorAll('.ps-res-tab-btn[data-ps-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         triageState.preScoreTab = btn.dataset.psTab || 'dropped';

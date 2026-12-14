@@ -115,7 +115,7 @@
 
   const VIEW_SEARCH_MAP = {
     triage: { sel: '#trg-search', placeholder: 'Cari insiden, IP, Rule ID…' },
-    'triage-24h': { sel: '#b24-search', placeholder: 'Cari di Tarik 24 Jam…' },
+    'triage-24h': { sel: '#b24-search', placeholder: 'Cari di Tarik Historis (24 Jam)…' },
     'live-feed': { sel: '#live-search', placeholder: 'Cari Rule ID, path, IP, full_log…' },
     'triage-history': { sel: '#trghist-search', placeholder: 'Cari Alert ID, Case ID, Tenant…' },
     'triage-exclusions': { sel: '#ex-search', placeholder: 'Cari pola exclude, tenant, keterangan…' },
@@ -123,6 +123,78 @@
     'triage-evaluations': { sel: '#eval-search', placeholder: 'Cari penilaian, model, insiden, catatan…' },
     'triage-inspector': { sel: '#insp-search', placeholder: 'Filter alert di grup ini…' },
   };
+
+  const VIEW_META = {
+    triage: {
+      title: 'AI Triage',
+      subtitle: 'Antrean utama untuk menarik alert Wazuh, meninjau hasil AI, lalu membuat case atau aturan exclude.',
+      navId: '#tab-triage',
+      hubId: '#hub-tabs-triage',
+    },
+    'triage-24h': {
+      title: 'AI Triage · Tarik Historis (24 Jam)',
+      subtitle: 'Penarikan alert historis secara terpisah (12 jam, 24 jam, 7 hari, atau rentang WIB) tanpa mengubah watermark Antrean Aktif.',
+      navId: '#tab-triage',
+      hubId: '#hub-tabs-triage',
+    },
+    'live-feed': {
+      title: 'Live Feed Wazuh',
+      subtitle: 'Pantau aliran event mentah Wazuh secara 1:1 untuk pemeriksaan cepat sebelum atau sesudah triage.',
+      navId: '#tab-live-feed',
+      hubId: null,
+    },
+    'triage-monitor': {
+      title: 'Monitor & Laporan · Live AI',
+      subtitle: 'Pantau distribusi verdict antrean dan kesehatan micro-batch Ollama AI secara langsung.',
+      navId: '#tab-monitor-hub',
+      hubId: '#hub-tabs-monitor',
+    },
+    'triage-stats': {
+      title: 'Monitor & Laporan · Ringkasan & KPI',
+      subtitle: 'Rekap jumlah alert masuk, case dibuat ke Diptera, tenant aktif, dan efektivitas aturan exclude.',
+      navId: '#tab-monitor-hub',
+      hubId: '#hub-tabs-monitor',
+    },
+    'triage-prescoring': {
+      title: 'Monitor & Laporan · Filter & Jalur',
+      subtitle: 'Transparansi penyaringan: lihat alert Bypass LLM, Pre-Skip, Deduplikasi, dan pengalihan Jalur A/B.',
+      navId: '#tab-monitor-hub',
+      hubId: '#hub-tabs-monitor',
+    },
+    'triage-exclusions': {
+      title: 'Daftar Exclude',
+      subtitle: 'Kelola aturan pengecualian otomatis agar alert normal/noise tidak membebani analis dan AI.',
+      navId: '#tab-triage-exclusions',
+      hubId: null,
+    },
+    'triage-history': {
+      title: 'Audit & Evaluasi · Riwayat Case',
+      subtitle: 'Daftar case yang pernah dikirim ke Diptera beserta riwayat Wazuh Alert ID terkait.',
+      navId: '#tab-audit-hub',
+      hubId: '#hub-tabs-audit',
+    },
+    'triage-evaluations': {
+      title: 'Audit & Evaluasi · Penilaian AI',
+      subtitle: 'Koreksi prediksi AI dan ukur akurasi/recall model Ollama dari umpan balik analis.',
+      navId: '#tab-audit-hub',
+      hubId: '#hub-tabs-audit',
+    },
+    'triage-inspector': {
+      title: 'Inspector Alert',
+      subtitle: 'Lihat rincian alert 1-per-1 di dalam grup, pisahkan alert, atau kirim/exclude sebagian log saja.',
+      navId: '#tab-triage',
+      hubId: null,
+    },
+    settings: {
+      title: 'Pengaturan Sistem',
+      subtitle: 'Konfigurasi koneksi Wazuh Indexer, Ollama AI, Diptera, MISP/IP Intel, Routing Jalur, dan filter.',
+      navId: '#tab-settings',
+      hubId: null,
+    },
+  };
+
+  const ONBOARDING_DISMISS_KEY = 'providence_onboarding_dismissed_v1';
+  let lastFocusBeforeGuide = null;
 
   const bridgeViewListeners = [];
   const bridgeAuthListeners = [];
@@ -219,7 +291,6 @@
     const mainEl = $('main');
     const authScreen = $('#auth-screen');
     const userBar = $('#user-bar');
-    const openFromSettingsBtn = $('#btn-open-user-modal-from-settings');
     const umTabUsers = $('#um-tab-users');
     const navUsersBtn = $('#nav-users');
 
@@ -231,6 +302,7 @@
 
     if (lockedOut) {
       if ($('#user-modal')) $('#user-modal').hidden = true;
+      if ($('#guide-modal')) $('#guide-modal').hidden = true;
       if ($('#handoff-modal')) $('#handoff-modal').hidden = true;
       if ($('#view-settings')) $('#view-settings').hidden = true;
       const uInp = $('#login-username');
@@ -250,20 +322,12 @@
         badge.textContent = u.role === 'admin' ? 'Admin' : 'Analyst';
         badge.className = 'role-badge ' + (u.role === 'admin' ? 'role-admin' : 'role-analyst');
       }
-      if (openFromSettingsBtn) openFromSettingsBtn.hidden = false;
       if (umTabUsers) umTabUsers.hidden = u.role !== 'admin';
       if (navUsersBtn) navUsersBtn.hidden = u.role !== 'admin';
-      if ($('#sidebar-session-meta')) $('#sidebar-session-meta').hidden = true;
-      if ($('#sidebar-session-label')) $('#sidebar-session-label').textContent = `providence_session · @${u.username}`;
     } else {
       if (userBar) userBar.hidden = true;
-      if (openFromSettingsBtn) openFromSettingsBtn.hidden = true;
       if (umTabUsers) umTabUsers.hidden = true;
       if (navUsersBtn) navUsersBtn.hidden = true;
-      if ($('#sidebar-session-meta')) $('#sidebar-session-meta').hidden = false;
-      if ($('#sidebar-session-label')) {
-        $('#sidebar-session-label').textContent = state.authEnabled ? 'providence_session' : 'open_mode (no auth)';
-      }
     }
   }
 
@@ -597,20 +661,40 @@
     else btn.removeAttribute('aria-current');
   }
 
+  function syncOnboardingBannerUi() {
+    const banner = $('#onboarding-banner');
+    if (!banner) return;
+    let dismissed = false;
+    try {
+      dismissed = window.localStorage.getItem(ONBOARDING_DISMISS_KEY) === '1';
+    } catch {}
+    banner.hidden = dismissed;
+  }
+
+  function openGuideModal() {
+    const modal = $('#guide-modal');
+    if (!modal) return;
+    lastFocusBeforeGuide = document.activeElement;
+    modal.hidden = false;
+    $('#btn-close-guide-modal')?.focus();
+  }
+
+  function closeGuideModal() {
+    const modal = $('#guide-modal');
+    if (!modal) return;
+    modal.hidden = true;
+    if (lastFocusBeforeGuide && typeof lastFocusBeforeGuide.focus === 'function') {
+      try { lastFocusBeforeGuide.focus(); } catch {}
+    }
+    lastFocusBeforeGuide = null;
+  }
+
   function updateViewHeading() {
+    const meta = VIEW_META[state.view] || VIEW_META.triage;
     const heading = $('#view-heading');
-    if (!heading) return;
-    if (state.view === 'triage') heading.textContent = 'AI Triage Queue';
-    else if (state.view === 'triage-monitor') heading.textContent = 'Monitor AI & Distribusi';
-    else if (state.view === 'triage-24h') heading.textContent = 'Tarik Alert 24 Jam Terakhir';
-    else if (state.view === 'live-feed') heading.textContent = 'Live Feed Wazuh';
-    else if (state.view === 'triage-history') heading.textContent = 'Audit Case Triage';
-    else if (state.view === 'triage-exclusions') heading.textContent = 'Daftar Exclusion Rules';
-    else if (state.view === 'triage-prescoring') heading.textContent = 'Hasil Pre-Scoring (Bypass & Pre-Skip)';
-    else if (state.view === 'triage-stats') heading.textContent = 'Statistik AI Triage';
-    else if (state.view === 'triage-evaluations') heading.textContent = 'Penilaian Akurasi AI';
-    else if (state.view === 'triage-inspector') heading.textContent = 'Inspector Alert (Wazuh View)';
-    else if (state.view === 'settings') heading.textContent = 'Pengaturan';
+    const subtitle = $('#view-subtitle');
+    if (heading) heading.textContent = meta.title;
+    if (subtitle) subtitle.textContent = meta.subtitle;
   }
 
   function switchView(view, opts = {}) {
@@ -654,16 +738,26 @@
     if ($('#view-triage-inspector')) $('#view-triage-inspector').hidden = !isTrgInsp;
     if ($('#view-settings')) $('#view-settings').hidden = !isSettings;
 
-    syncSidebarItemState($('#tab-triage'), isTriage);
-    syncSidebarItemState($('#tab-triage-monitor'), isTrgMonitor);
-    syncSidebarItemState($('#tab-triage-24h'), isTriage24h);
-    syncSidebarItemState($('#tab-live-feed'), isLive);
-    syncSidebarItemState($('#tab-triage-history'), isTrgHist);
-    syncSidebarItemState($('#tab-triage-exclusions'), isTrgEx);
-    syncSidebarItemState($('#tab-triage-prescoring'), isTrgPs);
-    syncSidebarItemState($('#tab-triage-stats'), isTrgStats);
-    syncSidebarItemState($('#tab-triage-evaluations'), isTrgEval);
-    syncSidebarItemState($('#tab-settings'), isSettings);
+    const meta = VIEW_META[state.view] || VIEW_META.triage;
+    const sidebarNavIds = ['#tab-triage', '#tab-live-feed', '#tab-monitor-hub', '#tab-triage-exclusions', '#tab-audit-hub', '#tab-settings'];
+    for (const navId of sidebarNavIds) {
+      syncSidebarItemState($(navId), meta.navId === navId);
+    }
+
+    const hubIds = ['#hub-tabs-triage', '#hub-tabs-monitor', '#hub-tabs-audit'];
+    for (const hubId of hubIds) {
+      const hubEl = $(hubId);
+      if (!hubEl) continue;
+      const showHub = meta.hubId === hubId;
+      hubEl.hidden = !showHub;
+      if (showHub) {
+        hubEl.querySelectorAll('.hub-subtab-btn[data-view]').forEach((btn) => {
+          const isMatch = btn.dataset.view === state.view;
+          btn.classList.toggle('active', isMatch);
+          btn.setAttribute('aria-pressed', String(isMatch));
+        });
+      }
+    }
 
     if (isMobileViewport()) setSidebarOpen(false);
     updateViewHeading();
@@ -893,7 +987,38 @@
 
   function bindEvents() {
     $('#tab-settings')?.addEventListener('click', () => switchView('settings'));
-    $('#btn-open-user-modal-from-settings')?.addEventListener('click', () => openUserModal('account'));
+    $('#tab-monitor-hub')?.addEventListener('click', () => {
+      const monitorViews = ['triage-monitor', 'triage-stats', 'triage-prescoring'];
+      switchView(monitorViews.includes(state.view) ? state.view : 'triage-monitor');
+    });
+    $('#tab-audit-hub')?.addEventListener('click', () => {
+      const auditViews = ['triage-history', 'triage-evaluations'];
+      switchView(auditViews.includes(state.view) ? state.view : 'triage-history');
+    });
+    document.querySelectorAll('.hub-subtab-btn[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.view) switchView(btn.dataset.view);
+      });
+    });
+
+    $('#btn-open-guide')?.addEventListener('click', openGuideModal);
+    $('#btn-onboarding-guide')?.addEventListener('click', openGuideModal);
+    $('#btn-close-guide-modal')?.addEventListener('click', closeGuideModal);
+    $('#btn-guide-ok')?.addEventListener('click', closeGuideModal);
+    $('#guide-modal')?.addEventListener('click', (e) => {
+      if (e.target === $('#guide-modal')) closeGuideModal();
+    });
+    $('#btn-onboarding-dismiss')?.addEventListener('click', () => {
+      try { window.localStorage.setItem(ONBOARDING_DISMISS_KEY, '1'); } catch {}
+      if ($('#onboarding-banner')) $('#onboarding-banner').hidden = true;
+    });
+    $('#btn-guide-restore-onboarding')?.addEventListener('click', () => {
+      try { window.localStorage.removeItem(ONBOARDING_DISMISS_KEY); } catch {}
+      if ($('#onboarding-banner')) $('#onboarding-banner').hidden = false;
+      closeGuideModal();
+      if (state.view !== 'triage') switchView('triage');
+    });
+
     $('#nav-users')?.addEventListener('click', () => {
       if (isMobileViewport()) setSidebarOpen(false);
       openUserModal('users');
@@ -988,12 +1113,16 @@
       const exModalOpen = $('#exclude-preview-modal') && !$('#exclude-preview-modal').hidden;
       const handoffModalOpen = $('#handoff-modal') && !$('#handoff-modal').hidden;
       const userModalOpen = $('#user-modal') && !$('#user-modal').hidden;
+      const guideModalOpen = $('#guide-modal') && !$('#guide-modal').hidden;
       const drawerOpen = $('#triage-drawer') && !$('#triage-drawer').hidden;
-      const anyModalOpen = rawModalOpen || exModalOpen || handoffModalOpen || userModalOpen;
+      const anyModalOpen = rawModalOpen || exModalOpen || handoffModalOpen || userModalOpen || guideModalOpen;
 
       if (e.key === 'Escape') {
         const openQueueMenus = [...document.querySelectorAll('.queue-menu-popover')].filter((el) => !el.hidden);
-        if (rawModalOpen) {
+        if (guideModalOpen) {
+          e.preventDefault();
+          closeGuideModal();
+        } else if (rawModalOpen) {
           e.preventDefault();
           $('#btn-close-raw-json')?.click();
         } else if (exModalOpen) {
@@ -1048,6 +1177,7 @@
   }
 
   async function startAppSession() {
+    syncOnboardingBannerUi();
     if (!state.appStarted) {
       state.appStarted = true;
       updateDipteraLink();

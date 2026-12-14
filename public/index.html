@@ -13,8 +13,8 @@
   <link rel="stylesheet"
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261209b" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261209f" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261209b" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261214a" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261214a" />
 </head>
 
 <body>
@@ -106,7 +106,18 @@
         </div>
       </div>
 
-      <div class="topbar-right"></div>
+      <div class="topbar-right">
+        <button id="btn-open-guide" class="btn ghost btn-sm topbar-guide-btn" type="button"
+          title="Buka panduan singkat fungsi setiap menu dan cara menggunakan Providence">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"
+            stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+          <span>Panduan</span>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -125,10 +136,10 @@
       <hr class="sidebar-divider" />
 
       <div class="sidebar-section">
-        <div class="sidebar-heading sidebar-heading-accent">Operasional Harian</div>
-        <nav class="sidebar-nav" aria-label="Navigasi Operasional Harian">
+        <div class="sidebar-heading sidebar-heading-accent">Operasional</div>
+        <nav class="sidebar-nav" aria-label="Navigasi Operasional">
           <button class="sidebar-item active" id="tab-triage" type="button" aria-current="page"
-            title="Antrean alert aktif yang disaring dan dinilai AI">
+            title="Antrean alert aktif &amp; tarik historis 24 jam yang dinilai AI">
             <span class="sidebar-item-main">
               <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -140,19 +151,8 @@
             </span>
             <span class="tab-count" id="tab-triage-count">0</span>
           </button>
-          <button class="sidebar-item" id="tab-triage-monitor" type="button"
-            title="Pantau Triage Distribution dan Ollama Micro-Batch Health secara live">
-            <span class="sidebar-item-main">
-              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M12 3v9l6 3" />
-              </svg>
-              <span>Monitor AI</span>
-            </span>
-          </button>
           <button class="sidebar-item" id="tab-live-feed" type="button"
-            title="Pantau aliran alert mentah Wazuh secara real-time">
+            title="Pantau aliran alert mentah Wazuh secara real-time (1:1)">
             <span class="sidebar-item-main">
               <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -162,27 +162,26 @@
             </span>
             <span class="tab-count" id="tab-live-count">0</span>
           </button>
-          <button class="sidebar-item" id="tab-triage-24h" type="button"
-            title="Tarik histori alert terisolasi tanpa mengubah watermark utama">
-            <span class="sidebar-item-main">
-              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-              <span>Tarik 24 Jam</span>
-            </span>
-            <span class="tab-count" id="tab-triage-24h-count">0</span>
-          </button>
         </nav>
       </div>
 
       <div class="sidebar-section">
-        <div class="sidebar-heading">Tuning &amp; Kualitas</div>
-        <nav class="sidebar-nav" aria-label="Navigasi Tuning dan Kualitas">
+        <div class="sidebar-heading">Pemantauan &amp; Tuning</div>
+        <nav class="sidebar-nav" aria-label="Navigasi Pemantauan dan Tuning">
+          <button class="sidebar-item" id="tab-monitor-hub" type="button"
+            title="Monitor Live AI, Ringkasan KPI, serta hasil Filter &amp; Jalur">
+            <span class="sidebar-item-main">
+              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="20" x2="18" y2="10" />
+                <line x1="12" y1="20" x2="12" y2="4" />
+                <line x1="6" y1="20" x2="6" y2="14" />
+              </svg>
+              <span>Monitor &amp; Laporan</span>
+            </span>
+          </button>
           <button class="sidebar-item" id="tab-triage-exclusions" type="button"
-            title="Aturan saring otomatis untuk mengurangi noise berulang">
+            title="Aturan saring otomatis untuk mengurangi alert noise berulang">
             <span class="sidebar-item-main">
               <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -192,44 +191,8 @@
             </span>
             <span class="tab-count" id="tab-triage-exclusions-count">0</span>
           </button>
-          <button class="sidebar-item" id="tab-triage-prescoring" type="button"
-            title="Lihat hasil Pre-Scoring: Bypass LLM, Zona Abu-abu, dan Pre-Skip">
-            <span class="sidebar-item-main">
-              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 20V10" />
-                <path d="M18 20V4" />
-                <path d="M6 20v-4" />
-              </svg>
-              <span>Pre-Scoring</span>
-            </span>
-            <span class="tab-count" id="tab-triage-prescoring-count">0</span>
-          </button>
-          <button class="sidebar-item" id="tab-triage-evaluations" type="button"
-            title="Koreksi verdict dan ukur akurasi model Ollama">
-            <span class="sidebar-item-main">
-              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14 2 9.27l6.91-1.01L12 2z" />
-              </svg>
-              <span>Penilaian AI</span>
-            </span>
-            <span class="tab-count" id="tab-triage-evaluations-count">0</span>
-          </button>
-          <button class="sidebar-item" id="tab-triage-stats" type="button"
-            title="Ringkasan KPI, recall, dan distribusi alert">
-            <span class="sidebar-item-main">
-              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="20" x2="18" y2="10" />
-                <line x1="12" y1="20" x2="12" y2="4" />
-                <line x1="6" y1="20" x2="6" y2="14" />
-              </svg>
-              <span>Statistik</span>
-            </span>
-          </button>
-          <button class="sidebar-item" id="tab-triage-history" type="button"
-            title="Riwayat keputusan analis dan case yang dikirim ke Diptera">
+          <button class="sidebar-item" id="tab-audit-hub" type="button"
+            title="Riwayat case yang dikirim ke Diptera &amp; penilaian akurasi AI">
             <span class="sidebar-item-main">
               <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -237,9 +200,8 @@
                 <rect x="9" y="3" width="6" height="4" rx="1" />
                 <path d="M9 12h6M9 16h4" />
               </svg>
-              <span>Audit Triage</span>
+              <span>Audit &amp; Evaluasi</span>
             </span>
-            <span class="tab-count" id="tab-triage-history-count">0</span>
           </button>
         </nav>
       </div>
@@ -307,10 +269,6 @@
           <button class="btn ghost btn-xs sidebar-logout-btn" id="btn-logout" type="button"
             title="Keluar dari sesi">Keluar</button>
         </div>
-        <div class="sidebar-session-meta" id="sidebar-session-meta">
-          <span class="sse-dot is-live" id="sidebar-sse-dot" aria-hidden="true"></span>
-          <span class="mono" id="sidebar-session-label">providence_session</span>
-        </div>
         <div class="sidebar-shortcuts-hint" aria-label="Pintasan keyboard">
           <span><kbd>/</kbd> Cari</span>
           <span><kbd>Esc</kbd> Tutup</span>
@@ -321,8 +279,53 @@
     <main id="main-content" class="main-canvas" tabindex="-1">
       <div class="canvas-inner">
         <header class="view-header">
-          <h2 id="view-heading" class="view-title">AI Triage Queue</h2>
+          <div class="view-header-copy">
+            <h2 id="view-heading" class="view-title">AI Triage</h2>
+            <p id="view-subtitle" class="view-subtitle">Antrean utama untuk menarik alert Wazuh, meninjau hasil AI, lalu membuat case atau aturan exclude.</p>
+          </div>
         </header>
+
+        <nav id="hub-tabs-triage" class="hub-subtabs" aria-label="Mode AI Triage" hidden>
+          <button type="button" class="hub-subtab-btn active" id="subtab-triage-active" data-view="triage"
+            aria-pressed="true" title="Antrean operasional utama dengan Auto-Poll dan tracking watermark">
+            <span>Antrean Aktif</span>
+            <span class="tab-count" id="subtab-triage-count">0</span>
+          </button>
+          <button type="button" class="hub-subtab-btn" id="subtab-triage-24h" data-view="triage-24h"
+            aria-pressed="false" title="Tarik histori alert 12 jam / 24 jam / 7 hari / rentang WIB kustom secara terpisah tanpa mengubah watermark">
+            <span>Tarik Historis (24 Jam)</span>
+            <span class="tab-count" id="tab-triage-24h-count">0</span>
+          </button>
+        </nav>
+
+        <nav id="hub-tabs-monitor" class="hub-subtabs" aria-label="Tab Monitor &amp; Laporan" hidden>
+          <button type="button" class="hub-subtab-btn active" id="subtab-monitor-live" data-view="triage-monitor"
+            aria-pressed="true" title="Pantau distribusi verdict dan kesehatan antrean Ollama AI secara langsung">
+            <span>Monitor Live AI</span>
+          </button>
+          <button type="button" class="hub-subtab-btn" id="subtab-monitor-stats" data-view="triage-stats"
+            aria-pressed="false" title="Rekap jumlah alert masuk, case dibuat, dan efisiensi rule exclude">
+            <span>Ringkasan &amp; KPI</span>
+          </button>
+          <button type="button" class="hub-subtab-btn" id="subtab-monitor-prescoring" data-view="triage-prescoring"
+            aria-pressed="false" title="Lihat detail Bypass LLM, Pre-Skip, Deduplikasi, dan pengalihan Jalur A/B">
+            <span>Filter &amp; Jalur</span>
+            <span class="tab-count" id="tab-triage-prescoring-count">0</span>
+          </button>
+        </nav>
+
+        <nav id="hub-tabs-audit" class="hub-subtabs" aria-label="Tab Audit &amp; Evaluasi" hidden>
+          <button type="button" class="hub-subtab-btn active" id="subtab-audit-history" data-view="triage-history"
+            aria-pressed="true" title="Daftar case yang sudah dikirim ke Diptera beserta Wazuh Alert ID-nya">
+            <span>Riwayat Case</span>
+            <span class="tab-count" id="tab-triage-history-count">0</span>
+          </button>
+          <button type="button" class="hub-subtab-btn" id="subtab-audit-evaluations" data-view="triage-evaluations"
+            aria-pressed="false" title="Beri nilai dan koreksi prediksi AI agar akurasi model terukur">
+            <span>Penilaian AI</span>
+            <span class="tab-count" id="tab-triage-evaluations-count">0</span>
+          </button>
+        </nav>
 
         <!-- VIEW: Pengaturan Wazuh, Ollama & Integrasi Diptera -->
         <section id="view-settings" class="settings-view" role="tabpanel" aria-labelledby="tab-settings" hidden>
@@ -561,10 +564,6 @@
                 <h2 class="settings-title">Integrasi Diptera &amp; Daftar Tenant</h2>
                 <p class="field-hint">Hubungkan tombol <strong>Buat Case</strong> dari Providence langsung ke form
                   Diptera (auto-isi tenant &amp; Raw Alert JSON) beserta daftar tenant untuk resolusi alert.</p>
-              </div>
-              <div class="settings-head-actions">
-                <button class="btn ghost btn-xs" id="btn-open-user-modal-from-settings" type="button" hidden>Kelola Akun
-                  &amp; User</button>
               </div>
             </div>
 
@@ -1039,6 +1038,42 @@
             </div>
           </div>
 
+          <div id="onboarding-banner" class="onboarding-banner" role="region" aria-label="Panduan singkat pengguna baru">
+            <div class="onboarding-head">
+              <div class="onboarding-head-copy">
+                <strong>Alur Kerja Cepat Providence</strong>
+                <span>Baru pertama kali di sini? Ikuti 3 langkah berikut untuk memproses alert dengan aman:</span>
+              </div>
+              <div class="onboarding-head-actions">
+                <button type="button" class="btn ghost btn-xs" id="btn-onboarding-guide">Lihat Panduan Lengkap</button>
+                <button type="button" class="btn ghost btn-xs" id="btn-onboarding-dismiss">Mengerti, Sembunyikan</button>
+              </div>
+            </div>
+            <div class="onboarding-steps">
+              <div class="onboarding-step">
+                <span class="onboarding-step-num" aria-hidden="true">1</span>
+                <div class="onboarding-step-body">
+                  <strong>Tarik Alert</strong>
+                  <span>Pilih rentang waktu lalu klik <strong>Tarik Sekarang</strong>, atau nyalakan <strong>Auto-Poll</strong> untuk penarikan otomatis.</span>
+                </div>
+              </div>
+              <div class="onboarding-step">
+                <span class="onboarding-step-num" aria-hidden="true">2</span>
+                <div class="onboarding-step-body">
+                  <strong>Tinjau &amp; Ubah Outcome</strong>
+                  <span>Baca alasan AI pada kartu. Ubah status langsung ke <strong>True Positive</strong>, <strong>Perlu Ditinjau</strong>, atau <strong>False Positive</strong> bila perlu.</span>
+                </div>
+              </div>
+              <div class="onboarding-step">
+                <span class="onboarding-step-num" aria-hidden="true">3</span>
+                <div class="onboarding-step-body">
+                  <strong>Tindak Lanjuti</strong>
+                  <span>Klik <strong>Buat Case</strong> untuk mengirim serangan nyata ke Diptera, atau <strong>Exclude</strong> agar noise berulang tidak muncul lagi.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="triage-dashboard-grid">
             <div class="triage-stream-col">
               <div class="triage-status-bar">
@@ -1057,16 +1092,19 @@
                 </button>
                 <span class="sync-pill offline" id="trg-ai-pill">AI Standby</span>
                 <span class="spacer"></span>
-                <select id="trg-poll-range" class="triage-range-select" aria-label="Rentang waktu tarik manual">
+                <select id="trg-poll-range" class="triage-range-select" aria-label="Rentang waktu tarik manual"
+                  title="Pilih rentang waktu alert Wazuh yang akan ditarik ke Antrean Aktif">
                   <option value="1h" selected>1 Jam Terakhir</option>
                   <option value="watermark">Sejak Watermark</option>
                   <option value="custom">Rentang Kustom…</option>
                 </select>
-                <button type="button" class="btn primary btn-sm" id="btn-triage-poll-now">Tarik Sekarang</button>
+                <button type="button" class="btn primary btn-sm" id="btn-triage-poll-now"
+                  title="Tarik alert baru dari Wazuh sesuai rentang di samping lalu analisis dengan AI">Tarik Sekarang</button>
                 <button type="button" class="btn danger btn-sm" id="btn-triage-cancel" hidden>Batalkan</button>
                 <div class="queue-menu-wrap" id="trg-queue-menu-wrap">
                   <button type="button" class="btn ghost btn-sm" id="btn-triage-queue-menu" aria-haspopup="menu"
-                    aria-expanded="false" aria-controls="triage-queue-menu">⋮ Opsi</button>
+                    aria-expanded="false" aria-controls="triage-queue-menu"
+                    title="Opsi lanjutan: batas jumlah alert, bersihkan False Positive, atau reset antrean">⋮ Opsi</button>
                   <div class="queue-menu-popover" id="triage-queue-menu" role="menu" hidden>
                     <label class="queue-menu-field" for="trg-poll-size"
                       title="Maks alert ditarik per siklus (0 = tanpa batas)">
@@ -1274,12 +1312,9 @@
         </section>
 
         <!-- VIEW 1B: Monitor AI (Triage Distribution & Ollama Micro-Batch Health) -->
-        <section id="view-triage-monitor" class="triage-view" role="tabpanel" aria-labelledby="tab-triage-monitor" hidden>
+        <section id="view-triage-monitor" class="triage-view" role="tabpanel" aria-labelledby="subtab-monitor-live" hidden>
           <div class="triage-status-bar">
-            <div class="section-head-copy">
-              <h2 class="section-title">Monitor AI &amp; Distribusi</h2>
-              <p class="section-desc">Ringkasan distribusi verdict antrean dan kesehatan micro-batch Ollama secara live.</p>
-            </div>
+            <span class="field-hint">Distribusi verdict antrean aktif &amp; status pemrosesan batch Ollama AI secara langsung.</span>
             <span class="spacer"></span>
             <button type="button" class="btn ghost btn-sm" id="btn-monitor-refresh">Muat Ulang</button>
           </div>
@@ -1324,7 +1359,7 @@
         </section>
 
         <!-- VIEW 2: Penarikan Batch 24 Jam Terakhir -->
-        <section id="view-triage-24h" class="triage-view" role="tabpanel" aria-labelledby="tab-triage-24h" hidden>
+        <section id="view-triage-24h" class="triage-view" role="tabpanel" aria-labelledby="subtab-triage-24h" hidden>
           <div class="triage-status-bar">
             <span class="sync-pill offline" id="b24-status-pill">Siap</span>
             <button type="button" role="switch" aria-checked="true" class="triage-switch is-on" id="btn-b24-ai-toggle"
@@ -1333,21 +1368,23 @@
               <span class="triage-switch-track" aria-hidden="true"><span class="triage-switch-thumb"></span></span>
               <span class="triage-switch-state" id="b24-ai-switch-state">ON</span>
             </button>
-            <select id="b24-range" class="triage-range-select" aria-label="Rentang waktu tarik batch">
+            <select id="b24-range" class="triage-range-select" aria-label="Rentang waktu tarik historis"
+              title="Pilih rentang histori alert yang ingin ditarik tanpa mengganggu Antrean Aktif">
               <option value="24h" selected>24 Jam Terakhir</option>
               <option value="12h">12 Jam Terakhir</option>
               <option value="7d">7 Hari Terakhir</option>
               <option value="custom">Rentang Kustom…</option>
             </select>
             <input type="text" id="b24-target-tenant" class="triage-inline-input" placeholder="Semua tenant (opsional)"
-              aria-label="Filter tenant sebelum tarik 24 jam" spellcheck="false" />
+              aria-label="Filter tenant sebelum tarik historis" spellcheck="false" />
             <label class="triage-inline-field" for="b24-size" title="Maks alert ditarik (0 = Tanpa Batas)">
               <span>Maks</span>
               <input type="number" id="b24-size" min="0" value="0" placeholder="∞"
                 aria-label="Maks alert ditarik (0 = Tanpa Batas)" />
             </label>
             <span class="spacer"></span>
-            <button type="button" class="btn primary btn-sm" id="btn-b24-run">Mulai Tarik</button>
+            <button type="button" class="btn primary btn-sm" id="btn-b24-run"
+              title="Mulai menarik alert historis pada rentang terpilih (tidak mengubah watermark utama)">Mulai Tarik</button>
             <button type="button" class="btn danger btn-sm" id="btn-b24-cancel" hidden>Batalkan</button>
             <div class="queue-menu-wrap" id="b24-queue-menu-wrap">
               <button type="button" class="btn ghost btn-sm" id="btn-b24-queue-menu" aria-haspopup="menu"
@@ -1518,9 +1555,9 @@
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
             </div>
-            <h2 id="b24-empty-title">Belum ada data di menu Tarik 24 Jam</h2>
+            <h2 id="b24-empty-title">Belum ada data di tab Tarik Historis (24 Jam)</h2>
             <p id="b24-empty-desc">Pilih rentang waktu lalu tekan Mulai Tarik. Hasil penarikan di sini terpisah dari
-              antrean utama.</p>
+              Antrean Aktif dan tidak mengubah watermark utama.</p>
             <div class="empty-actions">
               <button type="button" class="btn primary btn-sm" id="btn-b24-empty-run">Mulai Tarik 24 Jam</button>
               <button type="button" class="btn ghost btn-sm" id="btn-b24-empty-reset-filter" hidden>Reset
@@ -2182,33 +2219,17 @@
             </div>
           </div>
 
-          <div class="triage-stats-panel triage-stats-panel-full">
+          <div class="triage-stats-panel triage-stats-panel-full stats-preskip-link-card">
             <div class="stats-panel-head">
               <div>
-                <h3>Alert Di-skip Pre-Scoring (Skor &lt; Zona Abu-abu)</h3>
-                <span class="field-hint">Rekap rule berskor rendah yang dilewati sebelum LLM agar tetap dapat diaudit
-                  dan bebas false negative.</span>
+                <h3>Alert Di-skip &amp; Pengalihan Jalur</h3>
+                <span class="field-hint">Daftar lengkap alert yang di-skip Pre-Scoring, digabung Deduplikasi, maupun dialihkan ke Jalur A/B tersedia di tab Filter &amp; Jalur.</span>
               </div>
-              <span class="sync-pill idle" id="stat-pre-dropped-pill">0 alert</span>
+              <div class="settings-inline">
+                <span class="sync-pill idle" id="stat-pre-dropped-pill">0 alert di-skip</span>
+                <button type="button" class="btn ghost btn-sm" id="btn-stats-goto-prescoring">Lihat Detail di Filter &amp; Jalur</button>
+              </div>
             </div>
-            <div class="wzh-discover-wrap">
-              <table class="wzh-discover-table">
-                <thead>
-                  <tr>
-                    <th>Tenant</th>
-                    <th>Rule ID &amp; Deskripsi</th>
-                    <th>Level</th>
-                    <th>Skor &amp; Sinyal</th>
-                    <th>Jumlah</th>
-                    <th>Contoh Agent / IP</th>
-                    <th>Terakhir</th>
-                    <th>Aksi</th>
-                  </tr>
-                </thead>
-                <tbody id="stats-predrop-tbody"></tbody>
-              </table>
-            </div>
-            <div id="stats-predrop-empty" class="field-hint" hidden>Belum ada alert yang di-skip oleh Pre-Scoring.</div>
           </div>
         </section>
 
@@ -2297,8 +2318,8 @@
               <span class="chip" id="eval-pending-count">0 grup</span>
             </div>
             <div id="eval-pending-list" class="eval-pending-list"></div>
-            <div id="eval-pending-empty" class="field-hint" hidden>Belum ada grup hasil analisis AI di antrean aktif
-              maupun Tarik 24 Jam.</div>
+            <div id="eval-pending-empty" class="field-hint" hidden>Belum ada grup hasil analisis AI di Antrean Aktif
+              maupun Tarik Historis (24 Jam).</div>
           </div>
 
           <div class="triage-stats-panel">
@@ -2706,11 +2727,97 @@
     </div>
   </div>
 
+  <!-- Modal Panduan Cepat Pengguna Baru -->
+  <div id="guide-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h2 id="guide-modal-title">Panduan Singkat Providence</h2>
+          <p class="field-hint">Ringkasan fungsi setiap menu, alur kerja harian SOC, dan arti tombol utama.</p>
+        </div>
+        <button type="button" class="btn ghost btn-sm" id="btn-close-guide-modal">Tutup</button>
+      </div>
+      <div class="modal-body guide-modal-body">
+        <div class="guide-section">
+          <h3>Alur Kerja Harian (3 Langkah)</h3>
+          <div class="onboarding-steps">
+            <div class="onboarding-step">
+              <span class="onboarding-step-num" aria-hidden="true">1</span>
+              <div class="onboarding-step-body">
+                <strong>Tarik Alert</strong>
+                <span>Di menu <strong>AI Triage</strong>, klik <strong>Tarik Sekarang</strong> atau aktifkan <strong>Auto-Poll</strong>. Untuk cek kejadian lampau tanpa mengganggu antrean utama, pindah ke tab <strong>Tarik Historis (24 Jam)</strong>.</span>
+              </div>
+            </div>
+            <div class="onboarding-step">
+              <span class="onboarding-step-num" aria-hidden="true">2</span>
+              <div class="onboarding-step-body">
+                <strong>Tinjau &amp; Ubah Outcome</strong>
+                <span>Periksa ringkasan AI, IP Intel, dan log. Klik badge status pada kartu (atau centang beberapa grup / per jalur) jika ingin mengganti <strong>True Positive</strong>, <strong>Perlu Ditinjau</strong>, atau <strong>False Positive</strong>.</span>
+              </div>
+            </div>
+            <div class="onboarding-step">
+              <span class="onboarding-step-num" aria-hidden="true">3</span>
+              <div class="onboarding-step-body">
+                <strong>Tindak Lanjuti</strong>
+                <span>Klik <strong>Buat Case</strong> untuk mengirim serangan valid ke Diptera, atau <strong>Exclude</strong> untuk menyaring noise berulang agar tidak membebani antrean lagi.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="guide-section">
+          <h3>Fungsi Menu Utama</h3>
+          <div class="guide-modal-grid">
+            <div class="guide-card">
+              <strong>AI Triage</strong>
+              <span>Tempat kerja utama analis: melihat grup alert hasil saringan AI (<strong>Antrean Aktif</strong>) dan menarik rentang historis terpisah (<strong>Tarik Historis 24 Jam</strong>).</span>
+            </div>
+            <div class="guide-card">
+              <strong>Live Wazuh</strong>
+              <span>Melihat aliran log mentah Wazuh secara 1:1 (tanpa pengelompokan), berguna untuk pengecekan cepat atau memastikan tidak ada alert tertinggal.</span>
+            </div>
+            <div class="guide-card">
+              <strong>Monitor &amp; Laporan</strong>
+              <span>Memantau beban pemrosesan AI Ollama (<strong>Monitor Live AI</strong>), angka KPI (<strong>Ringkasan &amp; KPI</strong>), dan hasil saringan/jalur (<strong>Filter &amp; Jalur</strong>).</span>
+            </div>
+            <div class="guide-card">
+              <strong>Daftar Exclude</strong>
+              <span>Mengelola aturan pengecualian (rule, path, IP, atau pengunci AND) agar alert yang memang normal otomatis tersaring sebelum dinilai AI.</span>
+            </div>
+            <div class="guide-card">
+              <strong>Audit &amp; Evaluasi</strong>
+              <span>Melihat histori case yang sudah dikirim ke Diptera (<strong>Riwayat Case</strong>) dan menilai ketepatan hasil analisis AI (<strong>Penilaian AI</strong>).</span>
+            </div>
+            <div class="guide-card">
+              <strong>Pengaturan</strong>
+              <span>Mengatur koneksi Wazuh Indexer, model Ollama AI, Diptera, MISP/IP Intel, aturan pengalihan Jalur, dan threshold filter.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="guide-section">
+          <h3>Arti Istilah &amp; Tombol di Kartu Insiden</h3>
+          <div class="guide-glossary-list">
+            <div><strong>True Positive / Perlu Ditinjau / False Positive:</strong> Status bahaya insiden. Bisa diubah satuan langsung dari kartu atau massal lewat kotak centang.</div>
+            <div><strong>Watermark &amp; Tarik Gap:</strong> Penanda waktu alert terakhir yang sudah ditarik. Jika Auto-Poll sempat OFF, klik <strong>Tarik Gap</strong> untuk mengejar jeda waktu tersebut.</div>
+            <div><strong>Jalur 1–4 &amp; Dialihkan A/B:</strong> Jalur pengelompokan alert (J1 High/Crit, J2 Web Vol, J3 Host, J4 Serangan; Dialihkan A = vulnerability mingguan, Dialihkan B = kesehatan agent).</div>
+            <div><strong>Buat Case / Quick Log / Nilai AI / Exclude:</strong> <em>Buat Case</em> kirim ke Diptera, <em>Quick Log</em> buka panel ringkasan &amp; log cepat, <em>Nilai AI</em> koreksi skor kualitas AI, <em>Exclude</em> buat aturan saring otomatis.</div>
+          </div>
+        </div>
+      </div>
+      <div class="wzh-modal-foot">
+        <button type="button" class="btn ghost btn-sm" id="btn-guide-restore-onboarding">Tampilkan Banner 3 Langkah</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn primary btn-sm" id="btn-guide-ok">Mengerti</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script src="/config.js?v=20261209b"></script>
-  <script src="/js/app.js?v=20261209d"></script>
-  <script src="/js/triage-ui.js?v=20261211a"></script>
+  <script src="/js/app.js?v=20261214a"></script>
+  <script src="/js/triage-ui.js?v=20261214a"></script>
 </body>
 
 </html>
