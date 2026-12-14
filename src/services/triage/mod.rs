@@ -528,7 +528,7 @@ impl TriageEngine {
             }
             if let Some(dip) = obj.get("diptera").and_then(Value::as_object) {
                 if let Some(u) = dip.get("url").and_then(Value::as_str) {
-                    next_cfg.diptera.url = u.trim().trim_end_matches('/').to_owned();
+                    next_cfg.diptera.url = validate_http_url_optional(u, "Diptera URL", true)?;
                 }
                 if let Some(ws) = dip.get("defaultWorkspace").and_then(Value::as_str) {
                     let s = ws.trim();
@@ -552,8 +552,12 @@ impl TriageEngine {
                 next_cfg.known_tenants = tenants;
             }
             if let Some(w) = obj.get("wazuh").and_then(Value::as_object) {
+                let prev_wazuh_url = next_cfg.wazuh.url.clone();
+                let mut url_changed = false;
                 if let Some(u) = w.get("url").and_then(Value::as_str) {
-                    next_cfg.wazuh.url = u.trim().trim_end_matches('/').to_owned();
+                    let clean_url = validate_http_url_optional(u, "Wazuh URL", false)?;
+                    url_changed = !clean_url.is_empty() && !same_url_origin(&prev_wazuh_url, &clean_url);
+                    next_cfg.wazuh.url = clean_url;
                 }
                 if let Some(ip) = w.get("indexPattern").and_then(Value::as_str) {
                     let s = ip.trim();
@@ -570,6 +574,8 @@ impl TriageEngine {
                     && !p.is_empty()
                 {
                     next_cfg.wazuh.password = p.to_owned();
+                } else if url_changed {
+                    next_cfg.wazuh.password.clear();
                 }
                 if let Some(b) = w.get("allowSelfSigned").and_then(Value::as_bool) {
                     next_cfg.wazuh.allow_self_signed = b;
@@ -619,9 +625,9 @@ impl TriageEngine {
             }
             if let Some(o) = obj.get("ollama").and_then(Value::as_object) {
                 if let Some(u) = o.get("baseUrl").and_then(Value::as_str) {
-                    let s = u.trim().trim_end_matches('/');
-                    if !s.is_empty() {
-                        next_cfg.ollama.base_url = s.to_owned();
+                    let clean = validate_http_url_optional(u, "Ollama URL", false)?;
+                    if !clean.is_empty() {
+                        next_cfg.ollama.base_url = clean;
                     }
                 }
                 if let Some(m) = o.get("model").and_then(Value::as_str) {
@@ -689,6 +695,8 @@ impl TriageEngine {
 
             let mut clear_ip_intel_cache = false;
             if let Some(ip_obj) = obj.get("ipIntel").and_then(Value::as_object) {
+                let prev_pg_host = next_cfg.ip_intel.pg_host.clone();
+                let prev_pg_port = next_cfg.ip_intel.pg_port;
                 if let Some(v) = ip_obj.get("enabled").and_then(Value::as_bool) {
                     next_cfg.ip_intel.enabled = v;
                 }
@@ -699,7 +707,8 @@ impl TriageEngine {
                     }
                 }
                 if let Some(v) = ip_obj.get("sidecarUrl").and_then(Value::as_str) {
-                    next_cfg.ip_intel.sidecar_url = v.trim().trim_end_matches('/').to_owned();
+                    next_cfg.ip_intel.sidecar_url =
+                        validate_http_url_optional(v, "IP Intel Sidecar URL", false)?;
                 }
                 if let Some(v) = ip_obj.get("pgHost").and_then(Value::as_str) {
                     next_cfg.ip_intel.pg_host = v.trim().to_owned();
@@ -713,10 +722,18 @@ impl TriageEngine {
                 if let Some(v) = ip_obj.get("pgUser").and_then(Value::as_str) {
                     next_cfg.ip_intel.pg_user = v.trim().to_owned();
                 }
+                let pg_changed = !same_pg_endpoint(
+                    &prev_pg_host,
+                    prev_pg_port,
+                    &next_cfg.ip_intel.pg_host,
+                    next_cfg.ip_intel.pg_port,
+                );
                 if let Some(v) = ip_obj.get("pgPassword").and_then(Value::as_str)
                     && !v.is_empty()
                 {
                     next_cfg.ip_intel.pg_password = v.to_owned();
+                } else if pg_changed {
+                    next_cfg.ip_intel.pg_password.clear();
                 }
                 if let Some(v) = ip_obj.get("pgSslMode").and_then(Value::as_str) {
                     let norm = v.trim().to_ascii_lowercase();
@@ -822,8 +839,13 @@ impl TriageEngine {
                 if let Some(v) = ps_obj.get("mispEnabled").and_then(Value::as_bool) {
                     next_cfg.pre_scoring.misp_enabled = v;
                 }
+                let prev_misp_url = next_cfg.pre_scoring.misp_url.clone();
+                let mut misp_url_changed = false;
                 if let Some(v) = ps_obj.get("mispUrl").and_then(Value::as_str) {
-                    next_cfg.pre_scoring.misp_url = v.trim().trim_end_matches('/').to_owned();
+                    let clean_misp = validate_http_url_optional(v, "MISP URL", false)?;
+                    misp_url_changed =
+                        !clean_misp.is_empty() && !same_url_origin(&prev_misp_url, &clean_misp);
+                    next_cfg.pre_scoring.misp_url = clean_misp;
                 }
                 if ps_obj
                     .get("clearMispApiKey")
@@ -835,6 +857,8 @@ impl TriageEngine {
                     && !v.trim().is_empty()
                 {
                     next_cfg.pre_scoring.misp_api_key = v.trim().to_owned();
+                } else if misp_url_changed {
+                    next_cfg.pre_scoring.misp_api_key.clear();
                 }
                 if let Some(v) = ps_obj.get("mispAllowSelfSigned").and_then(Value::as_bool) {
                     next_cfg.pre_scoring.misp_allow_self_signed = v;
@@ -965,10 +989,14 @@ impl TriageEngine {
 
     pub async fn test_wazuh(&self, override_cfg: Option<Value>) -> Result<TestWazuhResult, AppError> {
         let mut w = self.config.read().await.wazuh.clone();
+        let saved_url = w.url.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("wazuh").and_then(Value::as_object).unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(u) = inner.get("url").and_then(Value::as_str) {
-                w.url = u.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(u, "Wazuh URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_url, &clean);
+                w.url = clean;
             }
             if let Some(ip) = inner.get("indexPattern").and_then(Value::as_str)
                 && !ip.trim().is_empty()
@@ -982,6 +1010,8 @@ impl TriageEngine {
                 && !p.is_empty()
             {
                 w.password = p.to_owned();
+            } else if url_changed {
+                w.password.clear();
             }
             if let Some(b) = inner.get("allowSelfSigned").and_then(Value::as_bool) {
                 w.allow_self_signed = b;
@@ -995,11 +1025,15 @@ impl TriageEngine {
             let cfg = self.config.read().await;
             cfg.wazuh.clone()
         };
+        let saved_url = wazuh_cfg.url.clone();
         let mut override_known: Vec<String> = Vec::new();
         if let Some(ov) = override_body.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("wazuh").and_then(Value::as_object).unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(u) = inner.get("url").and_then(Value::as_str) {
-                wazuh_cfg.url = u.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(u, "Wazuh URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_url, &clean);
+                wazuh_cfg.url = clean;
             }
             if let Some(ip) = inner.get("indexPattern").and_then(Value::as_str)
                 && !ip.trim().is_empty()
@@ -1013,6 +1047,8 @@ impl TriageEngine {
                 && !p.is_empty()
             {
                 wazuh_cfg.password = p.to_owned();
+            } else if url_changed {
+                wazuh_cfg.password.clear();
             }
             if let Some(b) = inner.get("allowSelfSigned").and_then(Value::as_bool) {
                 wazuh_cfg.allow_self_signed = b;
@@ -1246,10 +1282,11 @@ impl TriageEngine {
         let mut o = self.config.read().await.ollama.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("ollama").and_then(Value::as_object).unwrap_or(&ov);
-            if let Some(u) = inner.get("baseUrl").and_then(Value::as_str)
-                && !u.trim().is_empty()
-            {
-                o.base_url = u.trim().trim_end_matches('/').to_owned();
+            if let Some(u) = inner.get("baseUrl").and_then(Value::as_str) {
+                let clean = validate_http_url_optional(u, "Ollama URL", false)?;
+                if !clean.is_empty() {
+                    o.base_url = clean;
+                }
             }
             if let Some(m) = inner.get("model").and_then(Value::as_str)
                 && !m.trim().is_empty()
@@ -1270,6 +1307,8 @@ impl TriageEngine {
         override_cfg: Option<Value>,
     ) -> Result<TestIpIntelResult, AppError> {
         let mut c = self.config.read().await.ip_intel.clone();
+        let saved_pg_host = c.pg_host.clone();
+        let saved_pg_port = c.pg_port;
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("ipIntel").and_then(Value::as_object).unwrap_or(&ov);
             if let Some(v) = inner.get("enabled").and_then(Value::as_bool) {
@@ -1282,7 +1321,7 @@ impl TriageEngine {
                 }
             }
             if let Some(v) = inner.get("sidecarUrl").and_then(Value::as_str) {
-                c.sidecar_url = v.trim().trim_end_matches('/').to_owned();
+                c.sidecar_url = validate_http_url_optional(v, "IP Intel Sidecar URL", false)?;
             }
             if let Some(v) = inner.get("pgHost").and_then(Value::as_str) {
                 c.pg_host = v.trim().to_owned();
@@ -1296,10 +1335,14 @@ impl TriageEngine {
             if let Some(v) = inner.get("pgUser").and_then(Value::as_str) {
                 c.pg_user = v.trim().to_owned();
             }
+            let pg_changed =
+                !same_pg_endpoint(&saved_pg_host, saved_pg_port, &c.pg_host, c.pg_port);
             if let Some(v) = inner.get("pgPassword").and_then(Value::as_str)
                 && !v.is_empty()
             {
                 c.pg_password = v.to_owned();
+            } else if pg_changed {
+                c.pg_password.clear();
             }
             if let Some(v) = inner.get("pgSslMode").and_then(Value::as_str) {
                 let norm = v.trim().to_ascii_lowercase();
@@ -1316,18 +1359,24 @@ impl TriageEngine {
 
     pub async fn test_misp(&self, override_cfg: Option<Value>) -> Result<TestMispResult, AppError> {
         let mut cfg = self.config.read().await.pre_scoring.clone();
+        let saved_misp_url = cfg.misp_url.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov
                 .get("preScoring")
                 .and_then(Value::as_object)
                 .unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(v) = inner.get("mispUrl").and_then(Value::as_str) {
-                cfg.misp_url = v.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(v, "MISP URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_misp_url, &clean);
+                cfg.misp_url = clean;
             }
             if let Some(v) = inner.get("mispApiKey").and_then(Value::as_str)
                 && !v.trim().is_empty()
             {
                 cfg.misp_api_key = v.trim().to_owned();
+            } else if url_changed {
+                cfg.misp_api_key.clear();
             }
             if let Some(v) = inner.get("mispAllowSelfSigned").and_then(Value::as_bool) {
                 cfg.misp_allow_self_signed = v;
@@ -1412,11 +1461,12 @@ impl TriageEngine {
         request_host: Option<&str>,
     ) -> Result<Value, AppError> {
         let cfg = self.config.read().await.diptera.clone();
-        let raw_url = url_override.unwrap_or(&cfg.url).trim().trim_end_matches('/');
+        let raw_input = url_override.unwrap_or(&cfg.url);
+        let raw_url = validate_http_url_optional(raw_input, "Diptera URL", true)?;
         if raw_url.is_empty() {
             return Err(AppError::bad_request("URL Diptera belum dikonfigurasi."));
         }
-        let resolved_url = resolve_dynamic_diptera_url(raw_url, request_host);
+        let resolved_url = resolve_dynamic_diptera_url(&raw_url, request_host);
         let ws = workspace_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3730,6 +3780,74 @@ impl TriageEngine {
         }
     }
 
+    pub async fn update_groups_verdict(
+        &self,
+        is_queue: bool,
+        group_ids: &[String],
+        verdict: &str,
+    ) -> Result<Value, AppError> {
+        let normalized = verdict.trim().to_ascii_uppercase();
+        if !matches!(
+            normalized.as_str(),
+            "TRUE_POSITIVE" | "NEEDS_REVIEW" | "FALSE_POSITIVE"
+        ) {
+            return Err(AppError::bad_request(
+                "Outcome harus TRUE_POSITIVE, NEEDS_REVIEW, atau FALSE_POSITIVE.",
+            ));
+        }
+
+        let id_set: HashSet<String> = group_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if id_set.is_empty() {
+            return Err(AppError::bad_request(
+                "Pilih minimal 1 grup untuk diubah outcome-nya.",
+            ));
+        }
+
+        let updated = if is_queue {
+            let mut st = self.state.write().await;
+            let cnt = apply_verdict_to_groups(&mut st.groups, &id_set, &normalized);
+            if cnt == 0 {
+                return Err(AppError::not_found("Grup tidak ditemukan di antrean."));
+            }
+            self.save_state(&st).await;
+            cnt
+        } else {
+            let mut b = self.batch24h.write().await;
+            let cnt = apply_verdict_to_groups(&mut b.groups, &id_set, &normalized);
+            if cnt == 0 {
+                return Err(AppError::not_found(
+                    "Grup tidak ditemukan di daftar Tarik 24 Jam.",
+                ));
+            }
+            self.save_batch24h(&b).await;
+            cnt
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "verdict": normalized,
+                "updatedGroups": updated,
+                "snapshot": snap,
+            }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "verdict": normalized,
+                "updatedGroups": updated,
+                "snapshot": snap,
+            }))
+        }
+    }
+
     pub async fn reset_queue(&self, watermark_iso: Option<&str>) -> Value {
         self.bump_poll_epoch();
         let new_watermark = watermark_iso
@@ -5464,4 +5582,75 @@ pub fn resolve_dynamic_diptera_url(raw: &str, request_host: Option<&str>) -> Str
         return trimmed.replace("{host}", host);
     }
     trimmed.to_owned()
+}
+
+fn apply_verdict_to_groups(
+    groups: &mut [TriageGroup],
+    id_set: &HashSet<String>,
+    normalized_verdict: &str,
+) -> usize {
+    let mut updated = 0usize;
+    for grp in groups.iter_mut() {
+        if id_set.contains(&grp.group_id) {
+            grp.verdict = normalized_verdict.to_owned();
+            grp.unanalyzed = false;
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub fn validate_http_url_optional(
+    raw: &str,
+    field_name: &str,
+    allow_port_shorthand: bool,
+) -> Result<String, AppError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if allow_port_shorthand
+        && let Some(port_part) = trimmed.strip_prefix(':')
+        && port_part.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return Ok(trimmed.to_owned());
+    }
+    let sample = if allow_port_shorthand && trimmed.contains("{host}") {
+        trimmed.replace("{host}", "placeholder.invalid")
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed = url::Url::parse(&sample).map_err(|_| {
+        AppError::bad_request(format!(
+            "{field_name} harus berupa URL http:// atau https:// yang valid."
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AppError::bad_request(format!(
+            "{field_name} harus berupa URL http:// atau https:// yang valid."
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b.trim()) else {
+        return false;
+    };
+    let Some(ha) = ua.host_str() else {
+        return false;
+    };
+    let Some(hb) = ub.host_str() else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ha.eq_ignore_ascii_case(hb)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn same_pg_endpoint(h1: &str, p1: u16, h2: &str, p2: u16) -> bool {
+    h1.trim().eq_ignore_ascii_case(h2.trim()) && p1 == p2
 }

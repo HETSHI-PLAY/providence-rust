@@ -90,7 +90,10 @@ async fn main_page_and_whitelisted_assets_are_served() {
     assert_eq!(app.config().section::<laravel::config::server::Server>().port, 9999);
 
     let index = app.get("/").await;
-    index.assert_ok().assert_see("Providence");
+    index
+        .assert_ok()
+        .assert_see("Providence")
+        .assert_header_contains("content-security-policy", "object-src 'none'");
 
     let triage_page = app.get("/triage").await;
     triage_page.assert_ok().assert_see("Providence");
@@ -354,18 +357,48 @@ async fn private_lan_cors_and_pna_headers_work_for_dhcp_ips() {
         "http://100.64.1.2:8787",
         "http://providence.local:8787",
     ] {
-        let opts = app
-            .request(Method::OPTIONS, "/api/triage/queue")
+        // Cross-origin private LAN handoff (public endpoint) reflects origin & PNA without credentials
+        let handoff_opts = app
+            .request(Method::OPTIONS, "/api/triage/handoff/tok123")
             .header("origin", origin)
             .header("access-control-request-private-network", "true")
             .await;
-        opts.assert_ok()
+        handoff_opts
+            .assert_ok()
             .assert_header("access-control-allow-origin", origin)
-            .assert_header("access-control-allow-credentials", "true")
+            .assert_header_missing("access-control-allow-credentials")
             .assert_header("vary", "Origin")
             .assert_header("access-control-allow-private-network", "true")
             .assert_json(json!({ "ok": true }));
+
+        // Cross-origin private LAN request to authenticated API must NOT expose credentials
+        let api_opts = app
+            .request(Method::OPTIONS, "/api/triage/queue")
+            .header("host", "192.168.1.55:9999")
+            .header("origin", origin)
+            .header("access-control-request-private-network", "true")
+            .await;
+        api_opts
+            .assert_ok()
+            .assert_header("access-control-allow-origin", "*")
+            .assert_header_missing("access-control-allow-credentials")
+            .assert_header("vary", "Origin")
+            .assert_json(json!({ "ok": true }));
     }
+
+    // Same-origin request keeps credentials allowed
+    let same_origin_opts = app
+        .request(Method::OPTIONS, "/api/triage/queue")
+        .header("host", "192.168.1.55:9999")
+        .header("origin", "http://192.168.1.55:9999")
+        .header("access-control-request-private-network", "true")
+        .await;
+    same_origin_opts
+        .assert_ok()
+        .assert_header("access-control-allow-origin", "http://192.168.1.55:9999")
+        .assert_header("access-control-allow-credentials", "true")
+        .assert_header("vary", "Origin")
+        .assert_header("access-control-allow-private-network", "true");
 
     let external = app
         .request(Method::OPTIONS, "/api/triage/queue")
@@ -373,7 +406,100 @@ async fn private_lan_cors_and_pna_headers_work_for_dhcp_ips() {
         .await;
     external
         .assert_ok()
-        .assert_header("access-control-allow-origin", "*");
+        .assert_header("access-control-allow-origin", "*")
+        .assert_header_missing("access-control-allow-credentials")
+        .assert_header("vary", "Origin");
+}
+
+#[laravel::test]
+async fn analyst_cannot_modify_system_config_probe_endpoints_or_purge() {
+    let dir = TempDirGuard::new("rbac-config");
+    let app = app_with_auth(&dir);
+
+    let admin_login = app
+        .post("/api/auth/login")
+        .json(json!({ "username": "admin", "password": "testpass123" }))
+        .await;
+    admin_login.assert_ok();
+
+    app.post("/api/users")
+        .with_cookies_from(&admin_login)
+        .json(json!({
+            "username": "analyst_sec",
+            "displayName": "Analis Keamanan",
+            "password": "analystpass123",
+            "role": "analyst"
+        }))
+        .await
+        .assert_created();
+
+    let analyst_login = app
+        .post("/api/auth/login")
+        .json(json!({ "username": "analyst_sec", "password": "analystpass123" }))
+        .await;
+    analyst_login.assert_ok();
+
+    // Analyst can still read config and triage queue
+    app.get("/api/triage/config")
+        .with_cookies_from(&analyst_login)
+        .await
+        .assert_ok();
+    app.get("/api/triage/queue")
+        .with_cookies_from(&analyst_login)
+        .await
+        .assert_ok();
+
+    // Analyst is forbidden from mutating system config, probing arbitrary URLs, or purging/resetting queue
+    app.post("/api/triage/config")
+        .with_cookies_from(&analyst_login)
+        .json(json!({ "aiEnabled": false }))
+        .await
+        .assert_forbidden();
+    app.post("/api/triage/test-wazuh")
+        .with_cookies_from(&analyst_login)
+        .json(json!({ "url": "http://127.0.0.1:9200" }))
+        .await
+        .assert_forbidden();
+    app.post("/api/triage/purge")
+        .with_cookies_from(&analyst_login)
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+    app.post("/api/triage/reset")
+        .with_cookies_from(&analyst_login)
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+
+    // Admin succeeds
+    app.post("/api/triage/config")
+        .with_cookies_from(&admin_login)
+        .json(json!({ "aiEnabled": false }))
+        .await
+        .assert_ok();
+}
+
+#[laravel::test]
+async fn login_per_ip_spray_rate_limit_blocks_across_usernames() {
+    let dir = TempDirGuard::new("spray-limit");
+    let app = app_with_auth(&dir);
+
+    for i in 0..30 {
+        app.post("/api/auth/login")
+            .header("x-forwarded-for", "198.51.100.77")
+            .json(json!({
+                "username": format!("spray_user_{i}"),
+                "password": "wrongpassword"
+            }))
+            .await
+            .assert_unauthorized();
+    }
+
+    app.post("/api/auth/login")
+        .header("x-forwarded-for", "198.51.100.77")
+        .json(json!({ "username": "admin", "password": "testpass123" }))
+        .await
+        .assert_too_many_requests();
 }
 
 #[laravel::test]

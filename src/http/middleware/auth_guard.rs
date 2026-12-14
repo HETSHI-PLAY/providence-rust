@@ -74,3 +74,37 @@ pub async fn require_admin(
 
     next.run(request).await
 }
+
+#[middleware]
+pub async fn require_admin_if_auth_enabled(
+    auth: Inject<Arc<AuthStore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !auth.auth_enabled {
+        return next.run(request).await;
+    }
+
+    let Some(cur) = request.extension::<CurrentUser>() else {
+        return Response::new((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "Silakan login terlebih dahulu",
+                "code": "AUTH_REQUIRED"
+            })),
+        ));
+    };
+
+    if cur.0.role != "admin" {
+        return Response::new((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "Akses ditolak: hanya admin yang dapat mengubah pengaturan atau menjalankan aksi sistem"
+            })),
+        ));
+    }
+
+    next.run(request).await
+}

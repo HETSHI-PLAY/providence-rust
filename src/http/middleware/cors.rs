@@ -1,6 +1,8 @@
 use laravel::http::{HeaderValue, Json, Method, Next, Request, Response, StatusCode, header, middleware};
 use serde_json::json;
 
+use crate::http::handlers::request_proto_and_host;
+
 pub fn is_private_or_local_origin(origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(origin) else {
         return false;
@@ -32,12 +34,32 @@ pub fn is_private_or_local_origin(origin: &str) -> bool {
     }
 }
 
+fn origin_matches_request_host(origin: &str, request: &Request) -> bool {
+    let Some((proto, req_host)) = request_proto_and_host(request) else {
+        return false;
+    };
+    let Ok(origin_url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Ok(req_url) = url::Url::parse(&format!("{proto}://{req_host}")) else {
+        return false;
+    };
+    let (Some(oh), Some(rh)) = (origin_url.host_str(), req_url.host_str()) else {
+        return false;
+    };
+    origin_url.scheme().eq_ignore_ascii_case(req_url.scheme())
+        && oh.eq_ignore_ascii_case(rh)
+        && origin_url.port_or_known_default() == req_url.port_or_known_default()
+}
+
 #[middleware]
 pub async fn api_cors(request: Request, next: Next) -> Response {
-    if !request.uri().path().starts_with("/api/") && request.uri().path() != "/api" {
+    let path = request.uri().path().to_owned();
+    if !path.starts_with("/api/") && path != "/api" {
         return next.run(request).await;
     }
 
+    let is_handoff = path.starts_with("/api/triage/handoff/");
     let origin = request
         .headers()
         .get(header::ORIGIN)
@@ -45,6 +67,9 @@ pub async fn api_cors(request: Request, next: Next) -> Response {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let same_origin = origin
+        .as_deref()
+        .is_some_and(|orig| origin_matches_request_host(orig, &request));
     let wants_pna = request
         .headers()
         .get("access-control-request-private-network")
@@ -60,15 +85,22 @@ pub async fn api_cors(request: Request, next: Next) -> Response {
 
     let has_origin = origin.is_some();
     let headers = response.headers_mut();
-    if let Some(orig) = origin
-        && is_private_or_local_origin(&orig)
-        && let Ok(orig_val) = HeaderValue::from_str(&orig)
+    if let Some(ref orig) = origin
+        && same_origin
+        && let Ok(orig_val) = HeaderValue::from_str(orig)
     {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig_val);
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
             HeaderValue::from_static("true"),
         );
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    } else if let Some(ref orig) = origin
+        && is_handoff
+        && is_private_or_local_origin(orig)
+        && let Ok(orig_val) = HeaderValue::from_str(orig)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig_val);
         headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     } else {
         headers.insert(
@@ -87,7 +119,7 @@ pub async fn api_cors(request: Request, next: Next) -> Response {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Content-Type, Authorization"),
     );
-    if wants_pna {
+    if wants_pna && (same_origin || is_handoff) {
         headers.insert(
             header::HeaderName::from_static("access-control-allow-private-network"),
             HeaderValue::from_static("true"),

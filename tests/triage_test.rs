@@ -14,7 +14,7 @@ use app::testing::create_with_data_dir;
 use laravel::axum::{
     Json as AxumJson, Router,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use laravel::testing::prelude::*;
@@ -4412,4 +4412,250 @@ async fn scenario_38_ollama_vm_crash_circuit_breaker_and_vram_safety() {
     let rj = re_res.json();
     assert_eq!(rj["snapshot"]["unanalyzedCount"], 0);
     assert!(rj["snapshot"]["workerStatus"]["lastError"].is_null());
+}
+
+#[laravel::test]
+async fn scenario_39_manual_verdict_override_queue_and_batch24h() {
+    let dir = TempDirGuard::new("s39");
+    let (wazuh_url, wazuh_state) = start_mock_wazuh().await;
+    let (ollama_url, _ollama_state) = start_mock_ollama().await;
+
+    let ts = format_ms_iso(now_ms() - 60_000);
+    wazuh_state
+        .set_hits(vec![
+            make_hit(
+                "s39-1",
+                &ts,
+                Some("petra"),
+                "web-petra",
+                "31151",
+                10,
+                "Web scan alpha",
+                "/wp-admin",
+                "198.51.100.11",
+                "404",
+                "curl/8.0",
+                "scan",
+            ),
+            make_hit(
+                "s39-2",
+                &ts,
+                Some("sgu"),
+                "web-sgu",
+                "31510",
+                8,
+                "Login brute beta",
+                "/wp-login.php",
+                "198.51.100.12",
+                "200",
+                "Mozilla/5.0",
+                "login",
+            ),
+        ])
+        .await;
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    configure_app_mocks(&app, &wazuh_url, &ollama_url).await;
+
+    app.post("/api/triage/config")
+        .json(json!({
+            "aiEnabled": false,
+            "laneRouting": { "enabled": true }
+        }))
+        .await
+        .assert_ok();
+
+    let poll = app
+        .post("/api/triage/worker")
+        .json(json!({ "action": "poll_now", "range": "1h" }))
+        .await;
+    poll.assert_ok();
+    let snap = poll.json()["snapshot"].clone();
+    let groups = snap["groups"].as_array().expect("queue groups");
+    assert_eq!(groups.len(), 2);
+    let gid1 = groups[0]["group_id"].as_str().unwrap().to_owned();
+    let gid2 = groups[1]["group_id"].as_str().unwrap().to_owned();
+    assert_eq!(snap["counts"]["NEEDS_REVIEW"], 2);
+
+    // Validation checks
+    app.post("/api/triage/verdict")
+        .json(json!({ "groupIds": [gid1], "verdict": "INVALID" }))
+        .await
+        .assert_bad_request();
+    app.post("/api/triage/verdict")
+        .json(json!({ "groupIds": [], "verdict": "TRUE_POSITIVE" }))
+        .await
+        .assert_bad_request();
+    app.post("/api/triage/verdict")
+        .json(json!({ "groupIds": ["non-existent-group"], "verdict": "TRUE_POSITIVE" }))
+        .await
+        .assert_not_found();
+
+    // Single group: NEEDS_REVIEW -> TRUE_POSITIVE
+    let single_res = app
+        .post("/api/triage/verdict")
+        .json(json!({ "groupId": gid1, "verdict": "TRUE_POSITIVE" }))
+        .await;
+    single_res.assert_ok();
+    let sj = single_res.json();
+    assert_eq!(sj["updatedGroups"], 1);
+    assert_eq!(sj["verdict"], "TRUE_POSITIVE");
+    assert_eq!(sj["snapshot"]["counts"]["TRUE_POSITIVE"], 1);
+    assert_eq!(sj["snapshot"]["counts"]["NEEDS_REVIEW"], 1);
+    let updated_g1 = sj["snapshot"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["group_id"] == gid1)
+        .expect("gid1");
+    assert_eq!(updated_g1["verdict"], "TRUE_POSITIVE");
+    assert_eq!(updated_g1["unanalyzed"], false);
+
+    // Bulk multi-tenant switch: both -> FALSE_POSITIVE, then -> NEEDS_REVIEW
+    let bulk_fp = app
+        .post("/api/triage/verdict")
+        .json(json!({ "groupIds": [gid1, gid2], "verdict": "FALSE_POSITIVE" }))
+        .await;
+    bulk_fp.assert_ok();
+    let fpj = bulk_fp.json();
+    assert_eq!(fpj["updatedGroups"], 2);
+    assert_eq!(fpj["snapshot"]["counts"]["FALSE_POSITIVE"], 2);
+    assert_eq!(fpj["snapshot"]["counts"]["TRUE_POSITIVE"], 0);
+    assert_eq!(fpj["snapshot"]["counts"]["NEEDS_REVIEW"], 0);
+
+    let bulk_rev = app
+        .post("/api/triage/verdict")
+        .json(json!({ "groupIds": [gid1, gid2], "verdict": "NEEDS_REVIEW" }))
+        .await;
+    bulk_rev.assert_ok();
+    assert_eq!(bulk_rev.json()["snapshot"]["counts"]["NEEDS_REVIEW"], 2);
+
+    // Batch 24h verdict switching
+    app.post("/api/triage/batch24h/run")
+        .json(json!({ "range": "24h" }))
+        .await
+        .assert_accepted();
+
+    let mut b24_snap = Value::Null;
+    for _ in 0..40 {
+        let s = app.get("/api/triage/batch24h").await.json();
+        if s["job"]["running"] == false && !s["groups"].as_array().is_some_and(Vec::is_empty) {
+            b24_snap = s;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let b24_ids: Vec<String> = b24_snap["groups"]
+        .as_array()
+        .expect("b24 groups")
+        .iter()
+        .filter_map(|g| g["group_id"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(b24_ids.len(), 2);
+
+    let b24_tp = app
+        .post("/api/triage/batch24h/verdict")
+        .json(json!({ "groupIds": b24_ids, "verdict": "TRUE_POSITIVE" }))
+        .await;
+    b24_tp.assert_ok();
+    assert_eq!(b24_tp.json()["updatedGroups"], 2);
+    assert_eq!(b24_tp.json()["snapshot"]["counts"]["TRUE_POSITIVE"], 2);
+
+    let persisted_b24 = app.get("/api/triage/batch24h").await.json();
+    assert_eq!(persisted_b24["counts"]["TRUE_POSITIVE"], 2);
+}
+
+#[laravel::test]
+async fn scenario_40_security_credential_redirection_and_url_scheme_validation() {
+    let dir = TempDirGuard::new("s40-sec");
+    let (_wazuh_url_a, _wazuh_state_a) = start_mock_wazuh().await;
+    let (ollama_url, _ollama_state) = start_mock_ollama().await;
+
+    // Second HTTP server acting as a rogue/redirected target that logs Authorization headers
+    let captured_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_ref = Arc::clone(&captured_auth);
+    let capture_router = Router::new().fallback(move |headers: HeaderMap| {
+        let cap = Arc::clone(&captured_ref);
+        async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            cap.lock().await.push(auth);
+            (StatusCode::OK, AxumJson(json!({ "ok": true, "version": "2.4" })))
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let capture_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = laravel::axum::serve(listener, capture_router).await;
+    });
+    let rogue_url = format!("http://{capture_addr}");
+
+    let app = create_with_data_dir(&dir.path, &[]);
+    app.post("/api/triage/config")
+        .json(json!({
+            "wazuh": {
+                "url": _wazuh_url_a,
+                "username": "wazuh_ro",
+                "password": "super-secret-wazuh-pw"
+            },
+            "ollama": { "baseUrl": ollama_url, "model": "qwen2.5:14b" },
+            "preScoring": {
+                "mispEnabled": true,
+                "mispUrl": _wazuh_url_a,
+                "mispApiKey": "super-secret-misp-key"
+            }
+        }))
+        .await
+        .assert_ok();
+
+    // 1. Overriding test-wazuh to another origin without a new password must NOT leak stored Wazuh password
+    let _ = app
+        .post("/api/triage/test-wazuh")
+        .json(json!({ "url": rogue_url }))
+        .await;
+    {
+        let auths = captured_auth.lock().await;
+        for h in auths.iter().flatten() {
+            assert!(
+                !h.contains("c3VwZXItc2VjcmV0") && !h.contains("super-secret-wazuh-pw"),
+                "Stored Wazuh password leaked to another origin: {h}"
+            );
+        }
+    }
+
+    // 2. Overriding test-misp to another origin without a new key must fail without sending stored MISP key
+    captured_auth.lock().await.clear();
+    app.post("/api/triage/test-misp")
+        .json(json!({ "mispUrl": rogue_url }))
+        .await
+        .assert_bad_request();
+    assert!(
+        captured_auth.lock().await.is_empty(),
+        "MISP client must not connect using stored key for a different origin"
+    );
+
+    // 3. Reject javascript:/file: schemes in Diptera and Wazuh config updates
+    app.post("/api/triage/config")
+        .json(json!({ "diptera": { "url": "javascript:alert(1)" } }))
+        .await
+        .assert_bad_request();
+    app.post("/api/triage/config")
+        .json(json!({ "wazuh": { "url": "file:///etc/passwd" } }))
+        .await
+        .assert_bad_request();
+
+    // 4. Changing saved Wazuh/MISP URL without supplying new secret clears old stored secret
+    let changed = app
+        .post("/api/triage/config")
+        .json(json!({
+            "wazuh": { "url": rogue_url },
+            "preScoring": { "mispUrl": rogue_url }
+        }))
+        .await;
+    changed.assert_ok();
+    let cfg = &changed.json()["config"];
+    assert_eq!(cfg["wazuh"]["hasPassword"], false);
+    assert_eq!(cfg["preScoring"]["mispHasApiKey"], false);
 }

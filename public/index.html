@@ -1159,32 +1159,51 @@
               </div>
 
               <div class="approval-toolbar">
-                <div class="appr-status-tabs" role="group" aria-label="Filter verdict AI triage">
-                  <button class="appr-status-btn trg-verdict-btn active" type="button" data-verdict="TRUE_POSITIVE"
-                    aria-pressed="true">
-                    True Positive <span class="tab-count" id="trg-count-tp">0</span>
-                  </button>
-                  <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="NEEDS_REVIEW"
-                    aria-pressed="false">
-                    Perlu Ditinjau <span class="tab-count" id="trg-count-review">0</span>
-                  </button>
-                  <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="FALSE_POSITIVE"
-                    aria-pressed="false">
-                    False Positive <span class="tab-count" id="trg-count-fp">0</span>
-                  </button>
-                  <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
-                    Semua <span class="tab-count" id="trg-count-all">0</span>
-                  </button>
-                </div>
+                <div class="triage-filter-primary-row">
+                  <div class="appr-status-tabs" role="group" aria-label="Filter verdict AI triage">
+                    <button class="appr-status-btn trg-verdict-btn active" type="button" data-verdict="TRUE_POSITIVE"
+                      aria-pressed="true">
+                      True Positive <span class="tab-count" id="trg-count-tp">0</span>
+                    </button>
+                    <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="NEEDS_REVIEW"
+                      aria-pressed="false">
+                      Perlu Ditinjau <span class="tab-count" id="trg-count-review">0</span>
+                    </button>
+                    <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="FALSE_POSITIVE"
+                      aria-pressed="false">
+                      False Positive <span class="tab-count" id="trg-count-fp">0</span>
+                    </button>
+                    <button class="appr-status-btn trg-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
+                      Semua <span class="tab-count" id="trg-count-all">0</span>
+                    </button>
+                  </div>
 
-                <div class="triage-lane-filter-wrap">
-                  <select id="trg-lane-filter" class="triage-lane-select" aria-label="Filter berdasarkan jalur">
-                    <option value="">Semua Jalur</option>
-                    <option value="lane_1">Jalur 1 · High/Crit</option>
-                    <option value="lane_2">Jalur 2 · Web Vol</option>
-                    <option value="lane_3">Jalur 3 · Host</option>
-                    <option value="lane_4">Jalur 4 · Serangan</option>
-                  </select>
+                  <div class="triage-lane-filter-wrap">
+                    <select id="trg-lane-filter" class="triage-lane-select" aria-label="Filter berdasarkan jalur">
+                      <option value="">Semua Jalur</option>
+                      <option value="lane_1">Jalur 1 · High/Crit</option>
+                      <option value="lane_2">Jalur 2 · Web Vol</option>
+                      <option value="lane_3">Jalur 3 · Host</option>
+                      <option value="lane_4">Jalur 4 · Serangan</option>
+                    </select>
+                  </div>
+
+                  <div class="triage-select-tools">
+                    <label class="triage-select-all-toggle" title="Centang semua grup yang tampil">
+                      <input type="checkbox" id="trg-select-all" aria-label="Centang semua grup yang tampil" />
+                      <span>Pilih Semua</span>
+                    </label>
+                    <select id="trg-select-lane" class="triage-select-lane-picker"
+                      aria-label="Centang grup berdasarkan jalur">
+                      <option value="">Centang Jalur…</option>
+                      <option value="ALL_VISIBLE">Semua Tampil</option>
+                      <option value="lane_1">Jalur 1 · High/Crit</option>
+                      <option value="lane_2">Jalur 2 · Web Vol</option>
+                      <option value="lane_3">Jalur 3 · Host</option>
+                      <option value="lane_4">Jalur 4 · Serangan</option>
+                      <option value="CLEAR">Bersihkan Pilihan</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div class="approval-filters">
@@ -1202,7 +1221,17 @@
 
               <div id="trg-merge-bar" class="triage-merge-bar" hidden>
                 <span id="trg-merge-msg" class="field-msg"></span>
-                <button type="button" class="btn primary btn-sm" id="btn-triage-merge">Gabungkan ke 1 Grup</button>
+                <div class="triage-merge-bar-actions">
+                  <select id="trg-bulk-verdict-select" class="triage-bulk-verdict-select"
+                    aria-label="Pilih outcome baru">
+                    <option value="TRUE_POSITIVE">True Positive</option>
+                    <option value="NEEDS_REVIEW">Perlu Ditinjau</option>
+                    <option value="FALSE_POSITIVE">False Positive</option>
+                  </select>
+                  <button type="button" class="btn primary btn-sm" id="btn-triage-bulk-verdict">Ubah Outcome</button>
+                  <button type="button" class="btn ghost btn-sm" id="btn-triage-merge">Gabungkan ke 1 Grup</button>
+                  <button type="button" class="btn ghost btn-sm" id="btn-triage-clear-select">Batal Pilih</button>
+                </div>
               </div>
 
               <div id="triage-skeleton" class="triage-skeleton-list" hidden aria-hidden="true">
@@ -1393,32 +1422,51 @@
           </div>
 
           <div class="approval-toolbar">
-            <div class="appr-status-tabs" role="group" aria-label="Filter verdict batch 24 jam">
-              <button class="appr-status-btn b24-verdict-btn active" type="button" data-verdict="TRUE_POSITIVE"
-                aria-pressed="true">
-                True Positive <span class="tab-count" id="b24-count-tp">0</span>
-              </button>
-              <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="NEEDS_REVIEW"
-                aria-pressed="false">
-                Perlu Ditinjau <span class="tab-count" id="b24-count-review">0</span>
-              </button>
-              <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="FALSE_POSITIVE"
-                aria-pressed="false">
-                False Positive <span class="tab-count" id="b24-count-fp">0</span>
-              </button>
-              <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
-                Semua <span class="tab-count" id="b24-count-all">0</span>
-              </button>
-            </div>
+            <div class="triage-filter-primary-row">
+              <div class="appr-status-tabs" role="group" aria-label="Filter verdict batch 24 jam">
+                <button class="appr-status-btn b24-verdict-btn active" type="button" data-verdict="TRUE_POSITIVE"
+                  aria-pressed="true">
+                  True Positive <span class="tab-count" id="b24-count-tp">0</span>
+                </button>
+                <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="NEEDS_REVIEW"
+                  aria-pressed="false">
+                  Perlu Ditinjau <span class="tab-count" id="b24-count-review">0</span>
+                </button>
+                <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="FALSE_POSITIVE"
+                  aria-pressed="false">
+                  False Positive <span class="tab-count" id="b24-count-fp">0</span>
+                </button>
+                <button class="appr-status-btn b24-verdict-btn" type="button" data-verdict="ALL" aria-pressed="false">
+                  Semua <span class="tab-count" id="b24-count-all">0</span>
+                </button>
+              </div>
 
-            <div class="triage-lane-filter-wrap">
-              <select id="b24-lane-filter" class="triage-lane-select" aria-label="Filter jalur tarik 24 jam">
-                <option value="">Semua Jalur</option>
-                <option value="lane_1">Jalur 1 · High/Crit</option>
-                <option value="lane_2">Jalur 2 · Web Vol</option>
-                <option value="lane_3">Jalur 3 · Host</option>
-                <option value="lane_4">Jalur 4 · Serangan</option>
-              </select>
+              <div class="triage-lane-filter-wrap">
+                <select id="b24-lane-filter" class="triage-lane-select" aria-label="Filter jalur tarik 24 jam">
+                  <option value="">Semua Jalur</option>
+                  <option value="lane_1">Jalur 1 · High/Crit</option>
+                  <option value="lane_2">Jalur 2 · Web Vol</option>
+                  <option value="lane_3">Jalur 3 · Host</option>
+                  <option value="lane_4">Jalur 4 · Serangan</option>
+                </select>
+              </div>
+
+              <div class="triage-select-tools">
+                <label class="triage-select-all-toggle" title="Centang semua grup yang tampil">
+                  <input type="checkbox" id="b24-select-all" aria-label="Centang semua grup yang tampil" />
+                  <span>Pilih Semua</span>
+                </label>
+                <select id="b24-select-lane" class="triage-select-lane-picker"
+                  aria-label="Centang grup berdasarkan jalur">
+                  <option value="">Centang Jalur…</option>
+                  <option value="ALL_VISIBLE">Semua Tampil</option>
+                  <option value="lane_1">Jalur 1 · High/Crit</option>
+                  <option value="lane_2">Jalur 2 · Web Vol</option>
+                  <option value="lane_3">Jalur 3 · Host</option>
+                  <option value="lane_4">Jalur 4 · Serangan</option>
+                  <option value="CLEAR">Bersihkan Pilihan</option>
+                </select>
+              </div>
             </div>
 
             <div class="approval-filters">
@@ -1436,7 +1484,16 @@
 
           <div id="b24-merge-bar" class="triage-merge-bar" hidden>
             <span id="b24-merge-msg" class="field-msg"></span>
-            <button type="button" class="btn primary btn-sm" id="btn-b24-merge">Gabungkan ke 1 Grup</button>
+            <div class="triage-merge-bar-actions">
+              <select id="b24-bulk-verdict-select" class="triage-bulk-verdict-select" aria-label="Pilih outcome baru">
+                <option value="TRUE_POSITIVE">True Positive</option>
+                <option value="NEEDS_REVIEW">Perlu Ditinjau</option>
+                <option value="FALSE_POSITIVE">False Positive</option>
+              </select>
+              <button type="button" class="btn primary btn-sm" id="btn-b24-bulk-verdict">Ubah Outcome</button>
+              <button type="button" class="btn ghost btn-sm" id="btn-b24-merge">Gabungkan ke 1 Grup</button>
+              <button type="button" class="btn ghost btn-sm" id="btn-b24-clear-select">Batal Pilih</button>
+            </div>
           </div>
 
           <div id="b24-skeleton" class="triage-skeleton-list" hidden aria-hidden="true">

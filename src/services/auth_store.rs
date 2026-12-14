@@ -19,6 +19,10 @@ pub const SESSION_COOKIE_NAME: &str = "providence_session";
 pub const DEFAULT_SESSION_TTL_HOURS: u64 = 168;
 pub const RATE_LIMIT_WINDOW_MS: i64 = 5 * 60 * 1000;
 pub const RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
+pub const RATE_LIMIT_MAX_PER_IP: usize = 30;
+pub const RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
+
+const DUMMY_PASSWORD_HASH: &str = "scrypt$00000000000000000000000000000000$00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
 const COOKIE_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -450,17 +454,35 @@ impl AuthStore {
         format!("{ip}|{}", username.trim().to_ascii_lowercase())
     }
 
+    fn rate_limit_ip_key(client_ip: &str) -> String {
+        let ip = if client_ip.trim().is_empty() {
+            "unknown"
+        } else {
+            client_ip.trim()
+        };
+        format!("ip|{ip}")
+    }
+
     async fn check_rate_limit(&self, client_ip: &str, username: &str) -> Result<(), AppError> {
         let key = Self::rate_limit_key(client_ip, username);
+        let ip_key = Self::rate_limit_ip_key(client_ip);
+        let now = now_ms();
         let mut map = self.failed_attempts.write().await;
         if let Some(entry) = map.get(&key) {
-            if now_ms() > entry.reset_at_ms {
+            if now > entry.reset_at_ms {
                 map.remove(&key);
-                return Ok(());
-            }
-            if entry.count >= RATE_LIMIT_MAX_ATTEMPTS {
+            } else if entry.count >= RATE_LIMIT_MAX_ATTEMPTS {
                 return Err(AppError::too_many_requests(
                     "Terlalu banyak percobaan login gagal. Coba lagi beberapa menit lagi.",
+                ));
+            }
+        }
+        if let Some(entry) = map.get(&ip_key) {
+            if now > entry.reset_at_ms {
+                map.remove(&ip_key);
+            } else if entry.count >= RATE_LIMIT_MAX_PER_IP {
+                return Err(AppError::too_many_requests(
+                    "Terlalu banyak percobaan login gagal dari IP Anda. Coba lagi beberapa menit lagi.",
                 ));
             }
         }
@@ -469,20 +491,35 @@ impl AuthStore {
 
     async fn record_failed_attempt(&self, client_ip: &str, username: &str) {
         let key = Self::rate_limit_key(client_ip, username);
+        let ip_key = Self::rate_limit_ip_key(client_ip);
         let now = now_ms();
         let mut map = self.failed_attempts.write().await;
-        match map.get_mut(&key) {
-            Some(cur) if now <= cur.reset_at_ms => {
-                cur.count += 1;
+        if map.len() >= 1000 {
+            map.retain(|_, v| v.reset_at_ms > now);
+        }
+        for target_key in [key, ip_key] {
+            if !map.contains_key(&target_key)
+                && map.len() >= RATE_LIMIT_MAX_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.reset_at_ms)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
             }
-            _ => {
-                map.insert(
-                    key,
-                    RateLimitEntry {
-                        count: 1,
-                        reset_at_ms: now + RATE_LIMIT_WINDOW_MS,
-                    },
-                );
+            match map.get_mut(&target_key) {
+                Some(cur) if now <= cur.reset_at_ms => {
+                    cur.count += 1;
+                }
+                _ => {
+                    map.insert(
+                        target_key,
+                        RateLimitEntry {
+                            count: 1,
+                            reset_at_ms: now + RATE_LIMIT_WINDOW_MS,
+                        },
+                    );
+                }
             }
         }
     }
@@ -699,9 +736,13 @@ impl AuthStore {
         self.check_rate_limit(client_ip, clean_user).await?;
 
         let row = self.find_user_by_username(clean_user).await?;
-        let valid = row
-            .as_ref()
-            .is_some_and(|u| u.is_active && verify_password(password, &u.password_hash));
+        let valid = match &row {
+            Some(u) => verify_password(password, &u.password_hash) && u.is_active,
+            None => {
+                let _ = verify_password(password, DUMMY_PASSWORD_HASH);
+                false
+            }
+        };
 
         if !valid {
             self.record_failed_attempt(client_ip, clean_user).await;

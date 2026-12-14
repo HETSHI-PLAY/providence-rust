@@ -2936,15 +2936,13 @@
     return base.filter((g) => String(g.lane || '').toLowerCase() === lf);
   }
 
-  function syncLaneFilterSelect(selEl, groups, bucket) {
-    if (!selEl) return;
-    const base = filterGroupsIgnoringLane(groups, bucket);
+  function countByLane(groups) {
     let c1 = 0;
     let c2 = 0;
     let c3 = 0;
     let c4 = 0;
     let cNone = 0;
-    for (const g of base) {
+    for (const g of groups || []) {
       const lane = String(g.lane || '').toLowerCase();
       if (lane === 'lane_1') c1 += 1;
       else if (lane === 'lane_2') c2 += 1;
@@ -2952,9 +2950,23 @@
       else if (lane === 'lane_4') c4 += 1;
       else cNone += 1;
     }
+    return { c1, c2, c3, c4, cNone, total: (groups || []).length };
+  }
+
+  function groupsMatchingActiveFiltersIgnoringLane(groups, bucket) {
+    const base = filterGroupsIgnoringLane(groups, bucket);
+    const v = bucket?.verdictFilter;
+    if (!v || v === 'ALL') return base;
+    return base.filter((g) => normalizeGroupVerdict(g) === v);
+  }
+
+  function syncLaneFilterSelect(selEl, groups, bucket) {
+    if (!selEl) return;
+    const base = filterGroupsIgnoringLane(groups, bucket);
+    const { c1, c2, c3, c4, cNone, total } = countByLane(base);
     const active = String(bucket?.laneFilter || '').trim().toLowerCase();
     const opts = [
-      { value: '', label: `Semua Jalur (${base.length})` },
+      { value: '', label: `Semua Jalur (${total})` },
       { value: 'lane_1', label: `Jalur 1 · High/Crit (${c1})` },
       { value: 'lane_2', label: `Jalur 2 · Web Vol (${c2})` },
       { value: 'lane_3', label: `Jalur 3 · Host (${c3})` },
@@ -2965,6 +2977,36 @@
     }
     selEl.innerHTML = opts.map((o) => `<option value="${o.value}">${B.esc(o.label)}</option>`).join('');
     selEl.value = opts.some((o) => o.value === active) ? active : '';
+  }
+
+  function syncSelectionControlsFor({ allGroups, visible, bucket, selectAllEl, selectLaneEl }) {
+    const visibleIds = (visible || []).map((g) => g.group_id);
+    const selectedVisibleCount = visibleIds.filter((id) => bucket.selectedGroupIds.has(id)).length;
+    if (selectAllEl) {
+      selectAllEl.disabled = visibleIds.length === 0;
+      selectAllEl.checked = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+      selectAllEl.indeterminate = selectedVisibleCount > 0 && selectedVisibleCount < visibleIds.length;
+    }
+    if (selectLaneEl) {
+      const laneScope = groupsMatchingActiveFiltersIgnoringLane(allGroups, bucket);
+      const { c1, c2, c3, c4, cNone } = countByLane(laneScope);
+      const selectedCount = bucket.selectedGroupIds.size;
+      const headLabel = selectedCount > 0 ? `Centang Jalur (${selectedCount} dipilih)…` : 'Centang Jalur…';
+      const opts = [
+        { value: '', label: headLabel },
+        { value: 'ALL_VISIBLE', label: `Semua Tampil (${visibleIds.length})` },
+        { value: 'lane_1', label: `Jalur 1 · High/Crit (${c1})` },
+        { value: 'lane_2', label: `Jalur 2 · Web Vol (${c2})` },
+        { value: 'lane_3', label: `Jalur 3 · Host (${c3})` },
+        { value: 'lane_4', label: `Jalur 4 · Serangan (${c4})` },
+      ];
+      if (cNone > 0) {
+        opts.push({ value: '__none__', label: `Tanpa Jalur (${cNone})` });
+      }
+      opts.push({ value: 'CLEAR', label: 'Bersihkan Pilihan' });
+      selectLaneEl.innerHTML = opts.map((o) => `<option value="${o.value}">${B.esc(o.label)}</option>`).join('');
+      selectLaneEl.value = '';
+    }
   }
 
   function summarizeGroupsClient(groups) {
@@ -3280,25 +3322,100 @@
     }
   }
 
-  function updateMergeBarFor(groups, selectedGroupIds, barEl, btnEl, msgEl) {
-    if (!barEl || !btnEl || !msgEl) return;
+  function updateMergeBarFor({ groups, selectedGroupIds, barEl, mergeBtnEl, bulkVerdictBtnEl, msgEl }) {
+    if (!barEl || !msgEl) return;
     const selected = groups.filter((g) => selectedGroupIds.has(g.group_id));
-    if (selected.length < 2) {
+    if (selected.length === 0) {
       barEl.hidden = true;
       return;
     }
     barEl.hidden = false;
+    const totalAlerts = selected.reduce((s, g) => s + Number(g.alert_count || g.alerts?.length || 0), 0);
     const tenants = [...new Set(selected.map((g) => String(g.tenant_mapped || '').toLowerCase()))];
     const crossTenant = tenants.length > 1;
-    btnEl.disabled = crossTenant;
-    if (crossTenant) {
-      msgEl.textContent = `Tidak dapat menggabungkan grup dari tenant yang berbeda (${tenants.join(', ')}).`;
+    if (bulkVerdictBtnEl) bulkVerdictBtnEl.disabled = false;
+    if (mergeBtnEl) {
+      if (selected.length < 2) {
+        mergeBtnEl.hidden = true;
+        mergeBtnEl.disabled = true;
+      } else {
+        mergeBtnEl.hidden = false;
+        mergeBtnEl.disabled = crossTenant;
+      }
+    }
+    if (selected.length >= 2 && crossTenant) {
+      msgEl.textContent = `${selected.length} grup dipilih (${totalAlerts} alert) — beda tenant (${tenants.join(', ')}), gabung grup dinonaktifkan.`;
       msgEl.className = 'field-msg err';
+    } else if (selected.length >= 2) {
+      msgEl.textContent = `${selected.length} grup dipilih (${totalAlerts} alert) pada tenant "${tenants[0] || 'unassigned'}".`;
+      msgEl.className = 'field-msg auto';
     } else {
-      const totalAlerts = selected.reduce((s, g) => s + Number(g.alert_count || g.alerts?.length || 0), 0);
-      msgEl.textContent = `${selected.length} grup dipilih (${totalAlerts} alert) pada tenant "${tenants[0]}".`;
+      msgEl.textContent = `1 grup dipilih (${totalAlerts} alert) pada tenant "${tenants[0] || 'unassigned'}".`;
       msgEl.className = 'field-msg auto';
     }
+  }
+
+  async function changeGroupsVerdict({ groupIds, verdict, isBatch24h = false, clearSelection = false, onErrorRestore = null }) {
+    const ids = (groupIds || []).map((s) => String(s || '').trim()).filter(Boolean);
+    const v = String(verdict || '').trim().toUpperCase();
+    const vMeta = VERDICT_META[v];
+    if (!ids.length || !vMeta) return false;
+    const apiPrefix = isBatch24h ? '/api/triage/batch24h' : '/api/triage';
+    const bucket = isBatch24h ? triageState.batch24h : triageState;
+    try {
+      const res = await B.apiFetch(`${apiPrefix}/verdict`, {
+        method: 'POST',
+        body: JSON.stringify({ groupIds: ids, verdict: v }),
+      });
+      mergeCachedAlerts(res.snapshot?.groups, isBatch24h);
+      if (clearSelection) {
+        bucket.selectedGroupIds.clear();
+      }
+      setQueueSnapshot(res.snapshot, isBatch24h);
+      if (isBatch24h) renderBatch24hView();
+      else renderTriageView();
+      const cnt = Number(res.updatedGroups || ids.length);
+      B.toast({
+        type: 'success',
+        title: cnt === 1 ? `Outcome diubah ke ${vMeta.label}` : `${cnt} grup diubah ke ${vMeta.label}`,
+      });
+      return true;
+    } catch (err) {
+      if (typeof onErrorRestore === 'function') onErrorRestore();
+      B.toast({ type: 'error', title: 'Gagal mengubah outcome', body: err.message });
+      return false;
+    }
+  }
+
+  function renderOutcomeSwitcherHtml(currentVerdict, extraClass = '') {
+    const cur = String(currentVerdict || 'NEEDS_REVIEW').toUpperCase();
+    return `
+      <div class="triage-card-outcome-switch ${B.esc(extraClass)}" role="group" aria-label="Ubah outcome grup">
+        <button type="button" class="triage-outcome-opt is-tp${cur === 'TRUE_POSITIVE' ? ' is-active' : ''}" data-verdict="TRUE_POSITIVE" aria-pressed="${cur === 'TRUE_POSITIVE'}">True Positive</button>
+        <button type="button" class="triage-outcome-opt is-review${cur === 'NEEDS_REVIEW' ? ' is-active' : ''}" data-verdict="NEEDS_REVIEW" aria-pressed="${cur === 'NEEDS_REVIEW'}">Perlu Ditinjau</button>
+        <button type="button" class="triage-outcome-opt is-fp${cur === 'FALSE_POSITIVE' ? ' is-active' : ''}" data-verdict="FALSE_POSITIVE" aria-pressed="${cur === 'FALSE_POSITIVE'}">False Positive</button>
+      </div>
+    `;
+  }
+
+  function wireOutcomeSwitcher(rootEl, { groupId, currentVerdict, isBatch24h }) {
+    if (!rootEl || !groupId) return;
+    const btns = [...rootEl.querySelectorAll('.triage-outcome-opt[data-verdict]')];
+    btns.forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const nextVerdict = btn.dataset.verdict;
+        if (!nextVerdict || nextVerdict === currentVerdict) return;
+        btns.forEach((b) => { b.disabled = true; });
+        const ok = await changeGroupsVerdict({
+          groupIds: [groupId],
+          verdict: nextVerdict,
+          isBatch24h,
+        });
+        if (!ok) {
+          btns.forEach((b) => { b.disabled = false; });
+        }
+      });
+    });
   }
 
   function filterVisibleGroupsFor(groups, bucket) {
@@ -4309,7 +4426,13 @@
         `<span class="chip mode-reporting">${B.esc(grp.tenant_mapped || 'unassigned')}</span>`,
         renderPreScoreChipHtml(grp),
         grp.unanalyzed ? '<span class="chip verdict-unanalyzed">Unanalyzed</span>' : '',
+        renderOutcomeSwitcherHtml(normalizeGroupVerdict(grp), 'is-drawer'),
       ].join('');
+      wireOutcomeSwitcher($('#drawer-badges .triage-card-outcome-switch'), {
+        groupId: grp.group_id,
+        currentVerdict: normalizeGroupVerdict(grp),
+        isBatch24h: Boolean(triageState.drawerIsBatch24h),
+      });
     }
 
     const agents = (grp.agents || []).map((a) => a.name).filter(Boolean).join(', ') || '—';
@@ -4481,7 +4604,7 @@
       card.innerHTML = `
         <div class="triage-card-head">
           <div class="triage-card-badges">
-            <label class="triage-select-wrap" title="Pilih untuk digabungkan dalam 1 tenant">
+            <label class="triage-select-wrap" title="Pilih grup untuk ubah outcome atau digabung">
               <input type="checkbox" class="trg-group-check" aria-label="Pilih grup ${B.esc(g.incident_title || g.group_id)}" ${isSelected ? 'checked' : ''} />
             </label>
             <span class="chip ${vMeta.cls}">${B.esc(vMeta.label)}</span>
@@ -4515,6 +4638,7 @@
           <button type="button" class="btn ghost btn-sm act-trg-inspect">Lihat ${g.alert_count || g.alerts?.length || 0} Alert</button>
           <button type="button" class="btn ghost btn-sm act-trg-ignore-exclude">Exclude</button>
           <button type="button" class="btn danger btn-sm act-trg-dismiss">Hapus</button>
+          ${renderOutcomeSwitcherHtml(normalizeGroupVerdict(g))}
         </div>
       `;
 
@@ -4541,6 +4665,12 @@
           existingScore: existingEval?.score,
           existingNote: existingEval?.note || '',
         });
+      });
+
+      wireOutcomeSwitcher($('.triage-card-outcome-switch', card), {
+        groupId: g.group_id,
+        currentVerdict: normalizeGroupVerdict(g),
+        isBatch24h,
       });
 
       $('.trg-group-check', card)?.addEventListener('change', (e) => {
@@ -4694,14 +4824,28 @@
     const allGroups = snap?.groups || [];
     syncLaneFilterSelect($('#trg-lane-filter'), allGroups, triageState);
     reconcileSelectionMaps(allGroups, triageState.selectedGroupIds, triageState.selectedSubAlertsByGroup);
-    updateMergeBarFor(allGroups, triageState.selectedGroupIds, $('#trg-merge-bar'), $('#btn-triage-merge'), $('#trg-merge-msg'));
+    const visible = filterVisibleGroupsFor(allGroups, triageState);
+    syncSelectionControlsFor({
+      allGroups,
+      visible,
+      bucket: triageState,
+      selectAllEl: $('#trg-select-all'),
+      selectLaneEl: $('#trg-select-lane'),
+    });
+    updateMergeBarFor({
+      groups: allGroups,
+      selectedGroupIds: triageState.selectedGroupIds,
+      barEl: $('#trg-merge-bar'),
+      mergeBtnEl: $('#btn-triage-merge'),
+      bulkVerdictBtnEl: $('#btn-triage-bulk-verdict'),
+      msgEl: $('#trg-merge-msg'),
+    });
     if (mergeOnly === true) return;
 
     const listEl = $('#triage-groups-list');
     const emptyEl = $('#triage-empty');
     if (!listEl || !emptyEl) return;
 
-    const visible = filterVisibleGroupsFor(allGroups, triageState);
     renderGroupCardsInto({
       allGroups,
       visible,
@@ -4826,14 +4970,28 @@
     const allGroups = snap?.groups || [];
     syncLaneFilterSelect($('#b24-lane-filter'), allGroups, bucket);
     reconcileSelectionMaps(allGroups, bucket.selectedGroupIds, bucket.selectedSubAlertsByGroup);
-    updateMergeBarFor(allGroups, bucket.selectedGroupIds, $('#b24-merge-bar'), $('#btn-b24-merge'), $('#b24-merge-msg'));
+    const visible = filterVisibleGroupsFor(allGroups, bucket);
+    syncSelectionControlsFor({
+      allGroups,
+      visible,
+      bucket,
+      selectAllEl: $('#b24-select-all'),
+      selectLaneEl: $('#b24-select-lane'),
+    });
+    updateMergeBarFor({
+      groups: allGroups,
+      selectedGroupIds: bucket.selectedGroupIds,
+      barEl: $('#b24-merge-bar'),
+      mergeBtnEl: $('#btn-b24-merge'),
+      bulkVerdictBtnEl: $('#btn-b24-bulk-verdict'),
+      msgEl: $('#b24-merge-msg'),
+    });
     if (mergeOnly === true) return;
 
     const listEl = $('#b24-groups-list');
     const emptyEl = $('#b24-empty');
     if (!listEl || !emptyEl) return;
 
-    const visible = filterVisibleGroupsFor(allGroups, bucket);
     renderGroupCardsInto({
       allGroups,
       visible,
@@ -6132,6 +6290,99 @@
       } else {
         renderTriageView();
       }
+    });
+
+    function wireSelectionAndBulkControls({
+      isBatch24h,
+      selectAllSel,
+      selectLaneSel,
+      bulkVerdictSel,
+      bulkVerdictBtnSel,
+      clearSelectBtnSel,
+      onRerender,
+    }) {
+      const bucket = isBatch24h ? triageState.batch24h : triageState;
+      $(selectAllSel)?.addEventListener('change', (e) => {
+        const allGroups = bucket.snapshot?.groups || [];
+        const visible = filterVisibleGroupsFor(allGroups, bucket);
+        if (e.target.checked) {
+          for (const g of visible) bucket.selectedGroupIds.add(g.group_id);
+        } else {
+          for (const g of visible) bucket.selectedGroupIds.delete(g.group_id);
+        }
+        onRerender();
+      });
+
+      $(selectLaneSel)?.addEventListener('change', (e) => {
+        const val = e.target.value;
+        e.target.value = '';
+        if (!val) return;
+        const allGroups = bucket.snapshot?.groups || [];
+        if (val === 'CLEAR') {
+          bucket.selectedGroupIds.clear();
+          onRerender();
+          return;
+        }
+        if (val === 'ALL_VISIBLE') {
+          const visible = filterVisibleGroupsFor(allGroups, bucket);
+          for (const g of visible) bucket.selectedGroupIds.add(g.group_id);
+          B.toast({ type: 'info', title: `${visible.length} grup dicentang` });
+          onRerender();
+          return;
+        }
+        const laneScope = groupsMatchingActiveFiltersIgnoringLane(allGroups, bucket);
+        const matching = val === '__none__'
+          ? laneScope.filter((g) => !g.lane)
+          : laneScope.filter((g) => String(g.lane || '').toLowerCase() === val);
+        bucket.selectedGroupIds.clear();
+        for (const g of matching) bucket.selectedGroupIds.add(g.group_id);
+        if (bucket.laneFilter && bucket.laneFilter !== val) {
+          bucket.laneFilter = val;
+          bucket.page = 1;
+        }
+        B.toast({ type: 'info', title: `${matching.length} grup pada jalur terpilih dicentang` });
+        onRerender();
+      });
+
+      $(bulkVerdictBtnSel)?.addEventListener('click', async () => {
+        const nextVerdict = $(bulkVerdictSel)?.value || '';
+        const ids = [...bucket.selectedGroupIds];
+        if (!ids.length || !nextVerdict) return;
+        const btn = $(bulkVerdictBtnSel);
+        if (btn) btn.disabled = true;
+        await changeGroupsVerdict({
+          groupIds: ids,
+          verdict: nextVerdict,
+          isBatch24h,
+          clearSelection: true,
+        });
+        if (btn) btn.disabled = false;
+      });
+
+      $(clearSelectBtnSel)?.addEventListener('click', () => {
+        bucket.selectedGroupIds.clear();
+        onRerender();
+      });
+    }
+
+    wireSelectionAndBulkControls({
+      isBatch24h: false,
+      selectAllSel: '#trg-select-all',
+      selectLaneSel: '#trg-select-lane',
+      bulkVerdictSel: '#trg-bulk-verdict-select',
+      bulkVerdictBtnSel: '#btn-triage-bulk-verdict',
+      clearSelectBtnSel: '#btn-triage-clear-select',
+      onRerender: renderTriageView,
+    });
+
+    wireSelectionAndBulkControls({
+      isBatch24h: true,
+      selectAllSel: '#b24-select-all',
+      selectLaneSel: '#b24-select-lane',
+      bulkVerdictSel: '#b24-bulk-verdict-select',
+      bulkVerdictBtnSel: '#btn-b24-bulk-verdict',
+      clearSelectBtnSel: '#btn-b24-clear-select',
+      onRerender: renderBatch24hView,
     });
 
     $('#trg-lane-filter')?.addEventListener('change', (e) => {

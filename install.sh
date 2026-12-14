@@ -383,9 +383,10 @@ EOF
     log_info "Membuat scrypt ADMIN_PASSWORD_HASH dari container..."
     local hash_out scrypt_hash
     hash_out="$(
-      docker compose -f "$SCRIPT_DIR/docker-compose.yml" run --rm --no-deps -T \
-        -e AUTH_ENABLED=false -e PGHOST= -e DATABASE_URL= \
-        providence providence hash-credential hash "$ADMIN_PLAIN_PW" 2>/dev/null || true
+      printf '%s\n' "$ADMIN_PLAIN_PW" | \
+        docker compose -f "$SCRIPT_DIR/docker-compose.yml" run --rm --no-deps -T \
+          -e AUTH_ENABLED=false -e PGHOST= -e DATABASE_URL= \
+          providence providence hash-credential hash --stdin 2>/dev/null || true
     )"
     scrypt_hash="$(printf '%s\n' "$hash_out" | extract_scrypt_hash || true)"
     if [[ -n "$scrypt_hash" ]]; then
@@ -521,8 +522,9 @@ install_native() {
     local hash_out scrypt_hash
     hash_out="$(
       cd "$SCRIPT_DIR" && \
+        printf '%s\n' "$ADMIN_PLAIN_PW" | \
         AUTH_ENABLED=false PGHOST= DATABASE_URL= \
-        "$bin_path" hash-credential hash "$ADMIN_PLAIN_PW" 2>/dev/null || true
+        "$bin_path" hash-credential hash --stdin 2>/dev/null || true
     )"
     scrypt_hash="$(printf '%s\n' "$hash_out" | extract_scrypt_hash || true)"
     if [[ -n "$scrypt_hash" ]]; then

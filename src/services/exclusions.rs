@@ -418,10 +418,10 @@ pub fn sanitize_exclusion_rule_value(raw: &Value, idx: usize) -> Option<Exclusio
     } else {
         "contains".to_owned()
     };
-    let pattern = raw
+    let pattern: String = raw
         .get("pattern")
         .and_then(|v| match v {
-            Value::String(s) => Some(s.trim().to_owned()),
+            Value::String(s) => Some(s.trim().chars().take(300).collect()),
             Value::Number(n) => Some(n.to_string()),
             _ => None,
         })
@@ -523,7 +523,7 @@ pub fn sanitize_exclusion_rule_value(raw: &Value, idx: usize) -> Option<Exclusio
 }
 
 pub fn sanitize_exclusion_rule_struct(mut rule: ExclusionRule, idx: usize) -> Option<ExclusionRule> {
-    rule.pattern = rule.pattern.trim().to_owned();
+    rule.pattern = rule.pattern.trim().chars().take(300).collect();
     if rule.pattern.is_empty() {
         return None;
     }
@@ -1154,7 +1154,11 @@ pub fn compile_wildcard_regex(pattern: &str, target: &str) -> Result<Regex, rege
     } else {
         escaped
     };
-    RegexBuilder::new(&expr).case_insensitive(true).build()
+    RegexBuilder::new(&expr)
+        .case_insensitive(true)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
 }
 
 pub fn matches_rule(candidates: &[String], rule: &ExclusionRule) -> bool {
@@ -1165,7 +1169,12 @@ pub fn matches_rule(candidates: &[String], rule: &ExclusionRule) -> bool {
     let needle_lower = needle.to_ascii_lowercase();
 
     let compiled_re = if rule.mode == "regex" {
-        match RegexBuilder::new(needle).case_insensitive(true).build() {
+        match RegexBuilder::new(needle)
+            .case_insensitive(true)
+            .size_limit(256 * 1024)
+            .dfa_size_limit(256 * 1024)
+            .build()
+        {
             Ok(r) => Some(r),
             Err(_) => return false,
         }

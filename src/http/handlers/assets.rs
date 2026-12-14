@@ -60,7 +60,14 @@ async fn serve_public_file(
 }
 
 pub async fn index(request: Request) -> Response {
-    serve_public_file("index.html", "text/html; charset=utf-8", &request).await
+    let mut resp = serve_public_file("index.html", "text/html; charset=utf-8", &request).await;
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'",
+        ),
+    );
+    resp
 }
 
 pub async fn styles_css(request: Request) -> Response {

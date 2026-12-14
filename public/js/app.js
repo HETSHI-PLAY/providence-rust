@@ -148,8 +148,8 @@
     let str = String(rawUrl || '').trim().replace(/\/+$/, '');
     if (!str) return '';
     const currentHost = window.location.hostname || 'localhost';
-    const currentProto = window.location.protocol || 'http:';
-    if (str.startsWith(':')) {
+    const currentProto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+    if (/^:\d{1,5}$/.test(str)) {
       return `${currentProto}//${currentHost}${str}`;
     }
     if (/\{host\}/i.test(str)) {
@@ -157,6 +157,9 @@
     }
     try {
       const u = new URL(str);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return '';
+      }
       const isRemoteClient =
         currentHost !== 'localhost' &&
         currentHost !== '127.0.0.1' &&
@@ -164,10 +167,11 @@
         currentHost !== '[::1]';
       if (isRemoteClient && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) {
         u.hostname = currentHost;
-        return u.toString().replace(/\/+$/, '');
       }
-    } catch {}
-    return str.replace(/\/+$/, '');
+      return u.toString().replace(/\/+$/, '');
+    } catch {
+      return '';
+    }
   }
 
   function updateDipteraLink() {

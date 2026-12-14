@@ -7,7 +7,7 @@ use crate::http::handlers::{
     auth, triage_batch24h, triage_config, triage_evaluations, triage_exclusions, triage_groups,
     triage_history, triage_worker, users,
 };
-use crate::http::middleware::{require_admin, require_auth};
+use crate::http::middleware::{require_admin, require_admin_if_auth_enabled, require_auth};
 
 async fn api_fallback() -> Response {
     Response::new((
@@ -36,21 +36,22 @@ pub fn routes(route: &mut Router) {
             route.delete("/users/{id}", users::destroy);
         });
 
-        // Triage config & connection tests
+        // Triage config (read allowed for signed-in operators) & connection/config mutations (Admin only)
         route.get("/triage/config", triage_config::get_config);
-        route.post("/triage/config", triage_config::update_config);
-        route.put("/triage/config", triage_config::update_config);
-        route.post("/triage/test-wazuh", triage_config::test_wazuh);
-        route.post("/triage/test-ollama", triage_config::test_ollama);
-        route.post("/triage/test-diptera", triage_config::test_diptera);
-        route.post("/triage/test-ip-intel", triage_config::test_ip_intel);
-        route.post("/triage/test-misp", triage_config::test_misp);
-        route
-            .post("/triage/enrich-ip-intel", triage_config::enrich_ip_intel)
-            .middleware(Timeout::none());
-        route
-            .post("/triage/resolve-tenants", triage_config::resolve_tenants)
-            .middleware(Timeout::none());
+        route.middleware(require_admin_if_auth_enabled).group(|route| {
+            route.post("/triage/config", triage_config::update_config);
+            route.put("/triage/config", triage_config::update_config);
+            route.post("/triage/test-wazuh", triage_config::test_wazuh);
+            route.post("/triage/test-ollama", triage_config::test_ollama);
+            route.post("/triage/test-diptera", triage_config::test_diptera);
+            route.post("/triage/test-ip-intel", triage_config::test_ip_intel);
+            route.post("/triage/test-misp", triage_config::test_misp);
+            route
+                .post("/triage/resolve-tenants", triage_config::resolve_tenants)
+                .middleware(Timeout::none());
+            route.post("/triage/reset", triage_groups::reset);
+            route.post("/triage/purge", triage_groups::purge);
+        });
 
         // Worker control, queue, stats, live feed, and SSE stream
         route
@@ -86,9 +87,11 @@ pub fn routes(route: &mut Router) {
         route.post("/triage/split", triage_groups::split);
         route.post("/triage/remove-alerts", triage_groups::remove_alerts);
         route.post("/triage/dismiss", triage_groups::dismiss);
+        route.post("/triage/verdict", triage_groups::set_verdict);
         route.post("/triage/ignore-exclude", triage_groups::ignore_exclude);
-        route.post("/triage/reset", triage_groups::reset);
-        route.post("/triage/purge", triage_groups::purge);
+        route
+            .post("/triage/enrich-ip-intel", triage_config::enrich_ip_intel)
+            .middleware(Timeout::none());
 
         // Promote active queue groups / raw alerts to Case
         route
@@ -106,6 +109,7 @@ pub fn routes(route: &mut Router) {
         route.post("/triage/batch24h/split", triage_batch24h::split);
         route.post("/triage/batch24h/remove-alerts", triage_batch24h::remove_alerts);
         route.post("/triage/batch24h/dismiss", triage_batch24h::dismiss);
+        route.post("/triage/batch24h/verdict", triage_batch24h::set_verdict);
         route.post("/triage/batch24h/ignore-exclude", triage_batch24h::ignore_exclude);
         route
             .post("/triage/batch24h/promote", triage_batch24h::promote)
