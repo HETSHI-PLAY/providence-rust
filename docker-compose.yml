@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    # Default memakai malisper/pgrust (beta, kompatibel Postgres wire-protocol).
+    # Bisa di-override via POSTGRES_IMAGE=postgres:16-alpine di .env untuk fallback stabil.
+    image: ${POSTGRES_IMAGE:-malisper/pgrust:v0.4-beta}
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${PGDATABASE:-providence}
@@ -8,17 +10,18 @@ services:
       # Set PGPASSWORD kuat di file .env sebelum deploy ke production
       POSTGRES_PASSWORD: ${PGPASSWORD:-providence_dev_change_me}
     volumes:
-      - providence_pgdata:/var/lib/postgresql/data
+      - providence_pgrust_data:/var/lib/postgresql/data
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-providence} -d ${PGDATABASE:-providence}"]
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-providence} -d ${PGDATABASE:-providence} || psql -U ${PGUSER:-providence} -d ${PGDATABASE:-providence} -c 'SELECT 1' >/dev/null 2>&1"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 15s
 
   providence:
     build: .
@@ -53,5 +56,5 @@ services:
         max-file: "3"
 
 volumes:
-  providence_pgdata:
+  providence_pgrust_data:
   providence_data:

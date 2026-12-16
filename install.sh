@@ -207,7 +207,7 @@ select_mode() {
 
 has_existing_pg_volume() {
   command -v docker >/dev/null 2>&1 || return 1
-  docker volume ls --format '{{.Name}}' 2>/dev/null | grep -qE '(^|_)providence_pgdata$'
+  docker volume ls --format '{{.Name}}' 2>/dev/null | grep -qE '(^|_)providence_(pgrust_data|pgdata)$'
 }
 
 prepare_env() {
@@ -321,7 +321,7 @@ EOF
         set_env_var "$ENV_FILE" "PGPASSWORD" "$(generate_random_secret)"
         log_ok "PGPASSWORD acak dibuat untuk database Docker PostgreSQL"
       else
-        log_warn "PGPASSWORD di .env masih kosong dan volume providence_pgdata sudah ada; biarkan agar cocok dengan database existing atau samakan manual."
+        log_warn "PGPASSWORD di .env masih kosong dan volume data PostgreSQL sudah ada; biarkan agar cocok dengan database existing atau samakan manual."
       fi
     fi
   fi
