@@ -3,6 +3,11 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends lld clang && \
+    rm -rf /var/lib/apt/lists/*
+ENV RUSTFLAGS="-C linker=clang -C link-arg=-fuse-ld=lld"
+
 # Step A: Compile & cache third-party dependencies separately from app source
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \

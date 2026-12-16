@@ -401,7 +401,12 @@ EOF
 
   log_info "Menjalankan container postgres & providence..."
   docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d
-  docker image prune -f >/dev/null 2>&1 || true
+  if docker buildx version >/dev/null 2>&1; then
+    docker image prune -f >/dev/null 2>&1 || true
+    docker builder prune --filter "until=168h" -f >/dev/null 2>&1 || true
+  else
+    docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
+  fi
 
   if command -v curl >/dev/null 2>&1; then
     log_info "Menunggu healthcheck http://127.0.0.1:${FINAL_PORT}/healthz ..."

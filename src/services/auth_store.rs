@@ -437,6 +437,13 @@ impl AuthStore {
         })
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            AuthBackend::Postgres(_) => "postgres",
+            AuthBackend::Memory(_) => "memory",
+        }
+    }
+
     pub fn effective_cookie_secure(&self, is_https: bool) -> bool {
         if self.cookie_secure_auto {
             is_https

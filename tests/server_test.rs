@@ -585,3 +585,128 @@ async fn cookie_secure_auto_adapts_between_http_lan_and_https_proxy() {
         .assert_header_contains("set-cookie", "providence_session=")
         .assert_header_contains("set-cookie", "; Secure");
 }
+
+#[laravel::test]
+async fn providence_setup_command_initializes_env_and_preserves_existing_secrets() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let dir = TempDirGuard::new("cli-setup");
+    let app = app_open(&dir);
+    let env_path = dir.path.join(".env");
+    let env_str = env_path.to_string_lossy().into_owned();
+
+    let first = app
+        .command_args([
+            "setup",
+            "--env-file",
+            &env_str,
+            "--example",
+            ".env.example",
+            "--non-interactive",
+            "--port",
+            "9999",
+            "--admin-user",
+            "hetshi",
+            "--postgres-image",
+            "malisper/pgrust:v0.4-beta",
+        ])
+        .await;
+    first.assert_successful();
+
+    let body1 = std::fs::read_to_string(&env_path).expect("read generated .env");
+    let extract = |body: &str, key: &str| -> String {
+        body.lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().to_owned())
+            })
+            .next_back()
+            .unwrap_or_default()
+    };
+
+    let app_key1 = extract(&body1, "APP_KEY");
+    let pg_pw1 = extract(&body1, "PGPASSWORD");
+    assert!(app_key1.starts_with("base64:"), "APP_KEY must start with base64:: {app_key1}");
+    let decoded = BASE64
+        .decode(app_key1.trim_start_matches("base64:"))
+        .expect("decode base64 APP_KEY");
+    assert_eq!(decoded.len(), 32);
+    assert!(!pg_pw1.is_empty(), "PGPASSWORD should be generated");
+    assert_eq!(extract(&body1, "PORT"), "9999");
+    assert_eq!(extract(&body1, "HOST"), "0.0.0.0");
+    assert_eq!(extract(&body1, "ADMIN_USERNAME"), "hetshi");
+    assert_eq!(extract(&body1, "POSTGRES_IMAGE"), "malisper/pgrust:v0.4-beta");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&env_path)
+            .expect("stat .env")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let second = app
+        .command_args([
+            "setup",
+            "--env-file",
+            &env_str,
+            "--non-interactive",
+        ])
+        .await;
+    second.assert_successful();
+
+    let body2 = std::fs::read_to_string(&env_path).expect("read second .env");
+    assert_eq!(extract(&body2, "APP_KEY"), app_key1);
+    assert_eq!(extract(&body2, "PGPASSWORD"), pg_pw1);
+}
+
+#[laravel::test]
+async fn providence_doctor_command_outputs_json_and_flags_invalid_admin_hash() {
+    let dir = TempDirGuard::new("cli-doctor");
+    let app = app_open(&dir);
+    let good_env = dir.path.join(".env.good");
+    let good_str = good_env.to_string_lossy().into_owned();
+
+    app.command_args([
+        "setup",
+        "--env-file",
+        &good_str,
+        "--example",
+        ".env.example",
+        "--non-interactive",
+        "--port",
+        "9999",
+    ])
+    .await
+    .assert_successful();
+
+    let ok_res = app
+        .command_args(["doctor", "--env-file", &good_str, "--json"])
+        .await;
+    ok_res.assert_successful();
+    let ok_json: serde_json::Value =
+        serde_json::from_str(ok_res.output().trim()).expect("valid doctor json");
+    assert_eq!(ok_json["ok"], json!(true));
+    assert_eq!(ok_json["errors"], json!(0));
+
+    let bad_env = dir.path.join(".env.bad");
+    let bad_str = bad_env.to_string_lossy().into_owned();
+    std::fs::write(
+        &bad_env,
+        "AUTH_ENABLED=true\nADMIN_USERNAME=admin\nADMIN_PASSWORD_HASH=not-a-valid-hash\nDATA_DIR=./data\n",
+    )
+    .expect("write bad env");
+
+    let bad_res = app
+        .command_args(["doctor", "--env-file", &bad_str, "--json"])
+        .await;
+    bad_res.assert_exit_code(1);
+    let bad_json: serde_json::Value =
+        serde_json::from_str(bad_res.output().trim()).expect("valid bad doctor json");
+    assert_eq!(bad_json["ok"], json!(false));
+    assert_eq!(bad_json["errors"], json!(1));
+}

@@ -4,3 +4,6 @@
 *.html diff=html
 *.md diff=markdown
 *.rs diff=rust
+
+.agents/** linguist-vendored
+docs/** linguist-documentation

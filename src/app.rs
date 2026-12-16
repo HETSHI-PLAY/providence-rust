@@ -85,7 +85,7 @@ pub fn configure() -> ApplicationBuilder {
         })
 }
 
-fn detect_lan_ipv4_addrs() -> Vec<String> {
+pub(crate) fn detect_lan_ipv4_addrs() -> Vec<String> {
     let mut addrs = Vec::new();
     for target in ["10.255.255.255:80", "172.16.0.1:80", "192.168.0.1:80", "8.8.8.8:80"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
