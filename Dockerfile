@@ -1,19 +1,22 @@
-# syntax=docker/dockerfile:1.7
-
 # ---- Build stage ----
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
+# Step A: Compile & cache third-party dependencies separately from app source
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && \
+    printf 'fn main() {}\n' > src/main.rs && \
+    printf '' > src/lib.rs && \
+    cargo build --release --locked && \
+    rm -rf src target/release/providence-rust target/release/deps/libapp* target/release/deps/providence_rust* target/release/.fingerprint/providence-rust-* target/release/.fingerprint/app-*
+
+# Step B: Compile only app & providence-rust using cached dependencies
 COPY src ./src
 COPY database ./database
-
-RUN --mount=type=cache,id=providence-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=providence-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=providence-cargo-target,target=/app/target \
+RUN touch src/main.rs src/lib.rs && \
     cargo build --release --locked && \
-    cp /app/target/release/providence-rust /tmp/providence
+    cp target/release/providence-rust /tmp/providence
 
 # ---- Runtime stage ----
 FROM debian:bookworm-slim

@@ -358,8 +358,8 @@ EOF
     exit 1
   fi
 
-  log_info "Membangun image Docker Providence (dengan BuildKit cache mount)..."
-  DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -f "$SCRIPT_DIR/docker-compose.yml" build providence
+  log_info "Membangun image Docker Providence..."
+  docker compose -f "$SCRIPT_DIR/docker-compose.yml" build providence
 
   if (( NEED_APP_KEY == 1 )); then
     log_info "Membuat APP_KEY menggunakan laravel-rust (providence key:generate --show)..."
