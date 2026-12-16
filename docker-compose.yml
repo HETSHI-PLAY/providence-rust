@@ -24,7 +24,10 @@ services:
       start_period: 15s
 
   providence:
-    build: .
+    build:
+      context: .
+      args:
+        RUST_BUILD_JOBS: "${CARGO_BUILD_JOBS:-}"
     restart: unless-stopped
     depends_on:
       postgres:

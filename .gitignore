@@ -1,6 +1,11 @@
 # Rust
 /target
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
 # Node and Vite
 /node_modules
 /.vite
