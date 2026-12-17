@@ -8,10 +8,12 @@ use serde_json::json;
 
 use crate::http::handlers::{
     app_error_response, current_actor_label, json_ok, parse_json_body_as, parse_query_map,
+    wants_ssr,
 };
 use crate::services::triage::TriageEngine;
 use crate::services::triage::history::PromoteRequest;
 use crate::services::triage::models::HistoryQuery;
+use crate::views::triage_history;
 
 #[derive(Deserialize)]
 pub struct HandoffTokenParam {
@@ -59,7 +61,18 @@ pub async fn list_history(engine: Inject<Arc<TriageEngine>>, request: Request) -
         q: qmap.get("q").cloned().unwrap_or_default(),
         limit,
     };
-    json_ok(engine.list_case_history(query).await)
+    let data = engine.list_case_history(query).await;
+    if !wants_ssr(&request) {
+        return json_ok(data);
+    }
+    let ssr = json!({
+        "cardsHtml": triage_history::render_history_cards(&data.items),
+    });
+    let mut val = serde_json::to_value(&data).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ssr".into(), ssr);
+    }
+    json_ok(val)
 }
 
 pub async fn fetch_history_wazuh(

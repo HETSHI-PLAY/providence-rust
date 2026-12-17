@@ -4,8 +4,8 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::http::handlers::{
-    auth, triage_batch24h, triage_config, triage_evaluations, triage_exclusions, triage_groups,
-    triage_history, triage_worker, users,
+    auth, triage_batch24h, triage_config, triage_evaluations, triage_exclusions, triage_fragments,
+    triage_groups, triage_history, triage_worker, users,
 };
 use crate::http::middleware::{require_admin, require_admin_if_auth_enabled, require_auth};
 
@@ -125,6 +125,19 @@ pub fn routes(route: &mut Router) {
         route.get("/triage/evaluations", triage_evaluations::index);
         route.post("/triage/evaluations", triage_evaluations::store);
         route.delete("/triage/evaluations/{id}", triage_evaluations::destroy);
+
+        // Server-rendered HTML fragments (Rust SSR / HTMX)
+        route.get("/triage/fragments/stats-tenants", triage_fragments::stats_tenants);
+        route.get("/triage/fragments/stats-excluded", triage_fragments::stats_excluded);
+        route.get("/triage/fragments/history", triage_fragments::history_cards);
+        route.get(
+            "/triage/fragments/evaluations-models",
+            triage_fragments::evaluations_models,
+        );
+        route.get(
+            "/triage/fragments/evaluations-confusion",
+            triage_fragments::evaluations_confusion,
+        );
     });
 
     route.fallback(api_fallback);

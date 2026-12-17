@@ -4,6 +4,7 @@ pub mod triage_batch24h;
 pub mod triage_config;
 pub mod triage_evaluations;
 pub mod triage_exclusions;
+pub mod triage_fragments;
 pub mod triage_groups;
 pub mod triage_history;
 pub mod triage_worker;
@@ -78,6 +79,12 @@ pub fn parse_query_map(request: &Request) -> HashMap<String, String> {
     url::form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
+}
+
+pub fn wants_ssr(request: &Request) -> bool {
+    parse_query_map(request)
+        .get("ssr")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 pub fn current_actor_label(request: &Request) -> Option<String> {

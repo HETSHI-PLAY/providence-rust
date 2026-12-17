@@ -34,6 +34,9 @@ pub async fn setup(
     /// Paksa buat ulang APP_KEY baru walaupun sudah terisi.
     #[arg(long)]
     force_app_key: bool,
+    /// Lewati pembuatan PGPASSWORD acak jika volume database lama sudah ada.
+    #[arg(long)]
+    skip_pg_password: bool,
     console: &mut Console,
 ) -> u8 {
     let raw_content = match load_initial_dotenv(&env_file, &example) {
@@ -169,14 +172,18 @@ pub async fn setup(
 
     let existing_pg_pw = get_env_value(&lines, "PGPASSWORD").unwrap_or_default();
     if existing_pg_pw.is_empty() {
-        match generate_hex_secret(12) {
-            Ok(secret) => {
-                set_env_value(&mut lines, "PGPASSWORD", &secret);
-                summary.push(["PGPASSWORD", "dibuat acak (24-hex)"]);
-            }
-            Err(err) => {
-                console.error(format!("Gagal membuat PGPASSWORD acak: {err}"));
-                return 1;
+        if skip_pg_password {
+            summary.push(["PGPASSWORD", "dilewati (volume DB sudah ada)"]);
+        } else {
+            match generate_hex_secret(12) {
+                Ok(secret) => {
+                    set_env_value(&mut lines, "PGPASSWORD", &secret);
+                    summary.push(["PGPASSWORD", "dibuat acak (24-hex)"]);
+                }
+                Err(err) => {
+                    console.error(format!("Gagal membuat PGPASSWORD acak: {err}"));
+                    return 1;
+                }
             }
         }
     } else {

@@ -42,3 +42,7 @@ pic/
 /design/
 DESIGN.md
 
+# Local AI agent skills (tidak dibutuhkan saat runtime/build aplikasi)
+/.agent/
+/.agents/
+

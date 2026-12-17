@@ -127,15 +127,15 @@
   const VIEW_META = {
     triage: {
       title: 'AI Triage',
-      subtitle: 'Antrean utama untuk menarik alert Wazuh, meninjau hasil AI, lalu membuat case atau aturan exclude.',
+      subtitle: 'Tarik alert Wazuh (1 jam, 24 jam, atau rentang kustom WIB), tinjau hasil AI, lalu buat case atau aturan exclude.',
       navId: '#tab-triage',
-      hubId: '#hub-tabs-triage',
+      hubId: null,
     },
     'triage-24h': {
-      title: 'AI Triage · Tarik Historis (24 Jam)',
-      subtitle: 'Penarikan alert historis secara terpisah (12 jam, 24 jam, 7 hari, atau rentang WIB) tanpa mengubah watermark Antrean Aktif.',
+      title: 'AI Triage',
+      subtitle: 'Tarik alert Wazuh (1 jam, 24 jam, atau rentang kustom WIB), tinjau hasil AI, lalu buat case atau aturan exclude.',
       navId: '#tab-triage',
-      hubId: '#hub-tabs-triage',
+      hubId: null,
     },
     'live-feed': {
       title: 'Live Feed Wazuh',
@@ -699,7 +699,14 @@
 
   function switchView(view, opts = {}) {
     const allowed = ['triage', 'triage-monitor', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-prescoring', 'triage-stats', 'triage-evaluations', 'triage-inspector', 'settings'];
-    state.view = allowed.includes(view) ? view : 'triage';
+    let targetView = allowed.includes(view) ? view : 'triage';
+    if (targetView === 'triage-24h') {
+      targetView = 'triage';
+      const pollRange = $('#trg-poll-range');
+      if (pollRange) pollRange.value = '24h';
+      if ($('#trg-custom-range-bar')) $('#trg-custom-range-bar').hidden = true;
+    }
+    state.view = targetView;
 
     const targetPath = VIEW_PATH_MAP[state.view];
     if (!opts.skipHistory && targetPath && window.history && typeof window.history.pushState === 'function') {
@@ -744,7 +751,7 @@
       syncSidebarItemState($(navId), meta.navId === navId);
     }
 
-    const hubIds = ['#hub-tabs-triage', '#hub-tabs-monitor', '#hub-tabs-audit'];
+    const hubIds = ['#hub-tabs-monitor', '#hub-tabs-audit'];
     for (const hubId of hubIds) {
       const hubEl = $(hubId);
       if (!hubEl) continue;

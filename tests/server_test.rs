@@ -662,6 +662,22 @@ async fn providence_setup_command_initializes_env_and_preserves_existing_secrets
     let body2 = std::fs::read_to_string(&env_path).expect("read second .env");
     assert_eq!(extract(&body2, "APP_KEY"), app_key1);
     assert_eq!(extract(&body2, "PGPASSWORD"), pg_pw1);
+
+    let skip_env = dir.path.join(".env.skip");
+    let skip_str = skip_env.to_string_lossy().into_owned();
+    app.command_args([
+        "setup",
+        "--env-file",
+        &skip_str,
+        "--example",
+        ".env.example",
+        "--non-interactive",
+        "--skip-pg-password",
+    ])
+    .await
+    .assert_successful();
+    let skip_body = std::fs::read_to_string(&skip_env).expect("read skip env");
+    assert_eq!(extract(&skip_body, "PGPASSWORD"), "");
 }
 
 #[laravel::test]
@@ -709,4 +725,70 @@ async fn providence_doctor_command_outputs_json_and_flags_invalid_admin_hash() {
         serde_json::from_str(bad_res.output().trim()).expect("valid bad doctor json");
     assert_eq!(bad_json["ok"], json!(false));
     assert_eq!(bad_json["errors"], json!(1));
+}
+
+#[laravel::test]
+async fn rust_ssr_views_escape_html_and_serve_fragment_endpoints() {
+    use app::services::triage::models::{CaseHistoryEntry, TenantStatRow};
+    use app::views::{triage_history, triage_stats};
+
+    let xss_rows = vec![TenantStatRow {
+        tenant: "<script>alert(1)</script>".to_owned(),
+        active_groups: 2,
+        active_alerts: 5,
+        tp_alerts: 3,
+        review_alerts: 2,
+        fp_alerts: 0,
+        cases_created: 1,
+        case_alerts: 3,
+        exclusion_rules: 4,
+    }];
+    let rows_html = triage_stats::render_tenant_rows(&xss_rows);
+    assert!(rows_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!rows_html.contains("<script>"));
+
+    let xss_hist = vec![CaseHistoryEntry {
+        history_id: "h\"onerror=x".to_owned(),
+        created_at: "2026-12-16T08:00:00Z".to_owned(),
+        created_by: Some("<img src=x>".to_owned()),
+        workspace: "asoc".to_owned(),
+        tenant: "acme".to_owned(),
+        iris_case_id: Some("CASE-1".to_owned()),
+        iris_ticket_number: None,
+        incident_title: "<svg onload=alert(1)>".to_owned(),
+        ai_verdict: "TRUE_POSITIVE".to_owned(),
+        agents: vec!["srv-01".to_owned()],
+        source_ips: vec!["1.2.3.4".to_owned()],
+        rule_ids: vec!["31103".to_owned()],
+        alert_count: 1,
+        wazuh_alert_ids: vec!["alt-1".to_owned()],
+    }];
+    let hist_html = triage_history::render_history_cards(&xss_hist);
+    assert!(hist_html.contains("&lt;svg onload=alert(1)&gt;"));
+    assert!(hist_html.contains("data-history-id=\"h&quot;onerror=x\""));
+    assert!(!hist_html.contains("<svg"));
+
+    let dir = TempDirGuard::new("ssr-routes");
+    let app = app_open(&dir);
+
+    let stats_ssr = app.get("/api/triage/stats?ssr=1").await;
+    stats_ssr.assert_ok();
+    let stats_json = stats_ssr.json();
+    assert!(stats_json["ssr"]["tenantRowsHtml"].is_string());
+    assert!(stats_json["ssr"]["topExcludedRowsHtml"].is_string());
+
+    let hist_ssr = app.get("/api/triage/history?ssr=1").await;
+    hist_ssr.assert_ok();
+    let hist_json = hist_ssr.json();
+    assert!(hist_json["ssr"]["cardsHtml"].is_string());
+
+    let eval_ssr = app.get("/api/triage/evaluations?ssr=1").await;
+    eval_ssr.assert_ok();
+    let eval_json = eval_ssr.json();
+    assert!(eval_json["ssr"]["confusionRowsHtml"].as_str().is_some_and(|s| s.contains("AI: True Positive")));
+
+    let frag = app.get("/api/triage/fragments/evaluations-confusion").await;
+    frag.assert_ok()
+        .assert_header_contains("content-type", "text/html")
+        .assert_see("<tr><td><strong>AI: True Positive</strong></td>");
 }

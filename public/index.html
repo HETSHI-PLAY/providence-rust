@@ -13,8 +13,8 @@
   <link rel="stylesheet"
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261209b" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261214a" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261214a" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261216a" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261216a" />
 </head>
 
 <body>
@@ -139,7 +139,7 @@
         <div class="sidebar-heading sidebar-heading-accent">Operasional</div>
         <nav class="sidebar-nav" aria-label="Navigasi Operasional">
           <button class="sidebar-item active" id="tab-triage" type="button" aria-current="page"
-            title="Antrean alert aktif &amp; tarik historis 24 jam yang dinilai AI">
+            title="Tarik alert Wazuh (1 jam, 24 jam, atau rentang kustom), tinjau hasil AI, lalu buat case">
             <span class="sidebar-item-main">
               <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -284,19 +284,6 @@
             <p id="view-subtitle" class="view-subtitle">Antrean utama untuk menarik alert Wazuh, meninjau hasil AI, lalu membuat case atau aturan exclude.</p>
           </div>
         </header>
-
-        <nav id="hub-tabs-triage" class="hub-subtabs" aria-label="Mode AI Triage" hidden>
-          <button type="button" class="hub-subtab-btn active" id="subtab-triage-active" data-view="triage"
-            aria-pressed="true" title="Antrean operasional utama dengan Auto-Poll dan tracking watermark">
-            <span>Antrean Aktif</span>
-            <span class="tab-count" id="subtab-triage-count">0</span>
-          </button>
-          <button type="button" class="hub-subtab-btn" id="subtab-triage-24h" data-view="triage-24h"
-            aria-pressed="false" title="Tarik histori alert 12 jam / 24 jam / 7 hari / rentang WIB kustom secara terpisah tanpa mengubah watermark">
-            <span>Tarik Historis (24 Jam)</span>
-            <span class="tab-count" id="tab-triage-24h-count">0</span>
-          </button>
-        </nav>
 
         <nav id="hub-tabs-monitor" class="hub-subtabs" aria-label="Tab Monitor &amp; Laporan" hidden>
           <button type="button" class="hub-subtab-btn active" id="subtab-monitor-live" data-view="triage-monitor"
@@ -1095,6 +1082,9 @@
                 <select id="trg-poll-range" class="triage-range-select" aria-label="Rentang waktu tarik manual"
                   title="Pilih rentang waktu alert Wazuh yang akan ditarik ke Antrean Aktif">
                   <option value="1h" selected>1 Jam Terakhir</option>
+                  <option value="12h">12 Jam Terakhir</option>
+                  <option value="24h">24 Jam Terakhir</option>
+                  <option value="7d">7 Hari Terakhir</option>
                   <option value="watermark">Sejak Watermark</option>
                   <option value="custom">Rentang Kustom…</option>
                 </select>
@@ -2318,8 +2308,7 @@
               <span class="chip" id="eval-pending-count">0 grup</span>
             </div>
             <div id="eval-pending-list" class="eval-pending-list"></div>
-            <div id="eval-pending-empty" class="field-hint" hidden>Belum ada grup hasil analisis AI di Antrean Aktif
-              maupun Tarik Historis (24 Jam).</div>
+            <div id="eval-pending-empty" class="field-hint" hidden>Belum ada grup hasil analisis AI di antrean AI Triage.</div>
           </div>
 
           <div class="triage-stats-panel">
@@ -2745,7 +2734,7 @@
               <span class="onboarding-step-num" aria-hidden="true">1</span>
               <div class="onboarding-step-body">
                 <strong>Tarik Alert</strong>
-                <span>Di menu <strong>AI Triage</strong>, klik <strong>Tarik Sekarang</strong> atau aktifkan <strong>Auto-Poll</strong>. Untuk cek kejadian lampau tanpa mengganggu antrean utama, pindah ke tab <strong>Tarik Historis (24 Jam)</strong>.</span>
+                <span>Di menu <strong>AI Triage</strong>, pilih rentang waktu (<strong>1 Jam</strong>, <strong>24 Jam</strong>, <strong>7 Hari</strong>, atau <strong>Rentang Kustom WIB</strong>) lalu klik <strong>Tarik Sekarang</strong>, atau nyalakan <strong>Auto-Poll</strong>.</span>
               </div>
             </div>
             <div class="onboarding-step">
@@ -2770,7 +2759,7 @@
           <div class="guide-modal-grid">
             <div class="guide-card">
               <strong>AI Triage</strong>
-              <span>Tempat kerja utama analis: melihat grup alert hasil saringan AI (<strong>Antrean Aktif</strong>) dan menarik rentang historis terpisah (<strong>Tarik Historis 24 Jam</strong>).</span>
+              <span>Tempat kerja utama analis: menarik alert (1 jam, 24 jam, hingga kustom WIB), melihat ringkasan AI, mengubah outcome, lalu membuat case atau aturan exclude.</span>
             </div>
             <div class="guide-card">
               <strong>Live Wazuh</strong>
@@ -2816,8 +2805,8 @@
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script src="/config.js?v=20261209b"></script>
-  <script src="/js/app.js?v=20261214a"></script>
-  <script src="/js/triage-ui.js?v=20261214a"></script>
+  <script src="/js/app.js?v=20261216a"></script>
+  <script src="/js/triage-ui.js?v=20261216b"></script>
 </body>
 
 </html>

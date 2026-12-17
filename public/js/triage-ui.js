@@ -1214,22 +1214,14 @@
     const tBody = $('#stats-tenant-tbody');
     const tEmpty = $('#stats-tenant-empty');
     if (tBody && tEmpty) {
-      tBody.innerHTML = '';
       const rows = Array.isArray(data.perTenant) ? data.perTenant : [];
       if (!rows.length) {
+        tBody.innerHTML = '';
         tEmpty.hidden = false;
       } else {
         tEmpty.hidden = true;
-        for (const r of rows) {
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td><span class="chip mode-reporting">${B.esc(r.tenant)}</span></td>
-            <td class="mono">${r.activeGroups} grup (${r.activeAlerts} alert)</td>
-            <td class="mono">${r.casesCreated}</td>
-            <td class="mono">${r.caseAlerts}</td>
-            <td class="mono">${r.exclusionRules}</td>
-          `;
-          tBody.appendChild(tr);
+        if (typeof data.ssr?.tenantRowsHtml === 'string') {
+          tBody.innerHTML = data.ssr.tenantRowsHtml;
         }
       }
     }
@@ -1237,24 +1229,14 @@
     const exBody = $('#stats-top-ex-tbody');
     const exEmpty = $('#stats-top-ex-empty');
     if (exBody && exEmpty) {
-      exBody.innerHTML = '';
       const rows = Array.isArray(data.topExcludedRules) ? data.topExcludedRules : [];
       if (!rows.length) {
+        exBody.innerHTML = '';
         exEmpty.hidden = false;
       } else {
         exEmpty.hidden = true;
-        for (const r of rows) {
-          const tr = document.createElement('tr');
-          const tBadge = r.tenant
-            ? `<span class="chip mode-reporting">${B.esc(r.tenant)}</span>`
-            : '<span class="chip">Global</span>';
-          tr.innerHTML = `
-            <td class="mono">${B.esc(r.ruleLabel)}</td>
-            <td>${tBadge}</td>
-            <td class="mono">${r.count}</td>
-            <td class="mono">${r.lastAt ? B.esc(B.fmtWib(r.lastAt)) : '—'}</td>
-          `;
-          exBody.appendChild(tr);
+        if (typeof data.ssr?.topExcludedRowsHtml === 'string') {
+          exBody.innerHTML = data.ssr.topExcludedRowsHtml;
         }
       }
     }
@@ -1269,7 +1251,7 @@
 
   async function fetchTriageStats(silent = false) {
     try {
-      const res = await B.apiFetch('/api/triage/stats');
+      const res = await B.apiFetch('/api/triage/stats?ssr=1');
       if (res?.ok) {
         triageState.statsData = res;
         renderTriageStats(res);
@@ -1853,108 +1835,68 @@
     const mBody = $('#eval-model-tbody');
     const mEmpty = $('#eval-model-empty');
     if (mBody && mEmpty) {
-      mBody.innerHTML = '';
       const rows = Array.isArray(data.byModel) ? data.byModel : [];
       if (!rows.length) {
+        mBody.innerHTML = '';
         mEmpty.hidden = false;
       } else {
         mEmpty.hidden = true;
-        for (const r of rows) {
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td class="mono">${B.esc(r.model)}</td>
-            <td class="mono">${r.total}</td>
-            <td class="mono">${r.correct}</td>
-            <td class="mono">${r.incorrect}</td>
-            <td><span class="eval-status-badge ${r.accuracyPct >= 80 ? 'is-ok' : 'is-fix'}">${r.accuracyPct}%</span></td>
-            <td><span class="eval-status-badge ${Number(r.escalationRecallPct || 0) >= 95 ? 'is-ok' : 'is-fix'}" title="Strict TP Recall: ${Number(r.tpRecallPct || 0)}%">${Number(r.escalationRecallPct || 0)}%</span></td>
-            <td><span class="eval-score-badge">${Number(r.avgScore || 0).toFixed(2)}</span></td>
-          `;
-          mBody.appendChild(tr);
+        if (typeof data.ssr?.modelRowsHtml === 'string') {
+          mBody.innerHTML = data.ssr.modelRowsHtml;
         }
       }
     }
 
     const cBody = $('#eval-confusion-tbody');
-    if (cBody) {
-      const cf = data.confusion || {};
-      const matrixRows = [
-        { label: 'AI: True Positive', c1: cf.tpAsTp || 0, c2: cf.tpAsReview || 0, c3: cf.tpAsFp || 0, matchCol: 1 },
-        { label: 'AI: Perlu Ditinjau', c1: cf.reviewAsTp || 0, c2: cf.reviewAsReview || 0, c3: cf.reviewAsFp || 0, matchCol: 2 },
-        { label: 'AI: False Positive', c1: cf.fpAsTp || 0, c2: cf.fpAsReview || 0, c3: cf.fpAsFp || 0, matchCol: 3 },
-      ];
-      cBody.innerHTML = matrixRows.map((row) => {
-        const cls = (col, val) => (col === row.matchCol ? 'eval-cell-match' : val > 0 ? 'eval-cell-miss' : '');
-        return `
-          <tr>
-            <td><strong>${row.label}</strong></td>
-            <td class="mono ${cls(1, row.c1)}">${row.c1}</td>
-            <td class="mono ${cls(2, row.c2)}">${row.c2}</td>
-            <td class="mono ${cls(3, row.c3)}">${row.c3}</td>
-          </tr>
-        `;
-      }).join('');
+    if (cBody && typeof data.ssr?.confusionRowsHtml === 'string') {
+      cBody.innerHTML = data.ssr.confusionRowsHtml;
     }
 
     const pendingList = $('#eval-pending-list');
     const pendingEmpty = $('#eval-pending-empty');
     const pendingCount = $('#eval-pending-count');
     if (pendingList && pendingEmpty) {
-      pendingList.innerHTML = '';
       const pending = Array.isArray(data.pendingGroups) ? data.pendingGroups : [];
       if (pendingCount) pendingCount.textContent = `${pending.length} grup`;
       if (!pending.length) {
+        pendingList.innerHTML = '';
         pendingEmpty.hidden = false;
       } else {
         pendingEmpty.hidden = true;
-        for (const g of pending.slice(0, 30)) {
-          const aiMeta = VERDICT_META[g.aiVerdict] || VERDICT_META.NEEDS_REVIEW;
-          const row = document.createElement('div');
-          row.className = 'eval-pending-row';
-          const statusChip = g.evaluated
-            ? `<span class="eval-status-badge is-ok">Dinilai · Skor ${g.existingScore || 5}/5</span>`
-            : '<span class="chip">Belum Dinilai</span>';
-          row.innerHTML = `
-            <div class="eval-pending-main">
-              <div class="triage-card-badges">
-                <span class="chip ${aiMeta.cls}">AI: ${B.esc(aiMeta.label)}</span>
-                <span class="chip mode-reporting">${B.esc(g.tenant || 'unassigned')}</span>
-                <span class="chip ai-indigo mono">${B.esc(g.aiModel || '—')}</span>
-                <span class="chip">${B.esc(g.alertCount || 0)} alert</span>
-                ${statusChip}
-              </div>
-              <strong>${B.esc(g.incidentTitle || 'Security Incident')}</strong>
-              <span class="field-hint">${B.esc(g.aiReasoning || '—')}</span>
-            </div>
-            <div class="eval-pending-actions">
-              <button type="button" class="btn ghost btn-xs act-eval-agree">Sesuai ✓</button>
-              <button type="button" class="btn ai btn-xs act-eval-open">${g.evaluated ? 'Edit Nilai' : 'Koreksi / Nilai'}</button>
-            </div>
-          `;
-          $('.act-eval-agree', row)?.addEventListener('click', () => {
-            submitEvaluation({
-              groupId: g.groupId,
-              source: g.source,
-              analystVerdict: g.aiVerdict,
-              score: 5,
-              note: '',
-              applyVerdict: false,
+        if (typeof data.ssr?.pendingHtml === 'string') {
+          pendingList.innerHTML = data.ssr.pendingHtml;
+          const byKey = new Map(pending.map((g) => [`${g.source || ''}:${g.groupId || ''}`, g]));
+          pendingList.querySelectorAll('.act-eval-agree').forEach((btn) => {
+            const g = byKey.get(`${btn.dataset.source || ''}:${btn.dataset.groupId || ''}`);
+            if (!g) return;
+            btn.addEventListener('click', () => {
+              submitEvaluation({
+                groupId: g.groupId,
+                source: g.source,
+                analystVerdict: g.aiVerdict,
+                score: 5,
+                note: '',
+                applyVerdict: false,
+              });
             });
           });
-          $('.act-eval-open', row)?.addEventListener('click', () => {
-            openEvalModal({
-              groupId: g.groupId,
-              source: g.source,
-              tenant: g.tenant,
-              incidentTitle: g.incidentTitle,
-              aiVerdict: g.aiVerdict,
-              aiModel: g.aiModel,
-              aiReasoning: g.aiReasoning,
-              existingVerdict: g.existingAnalystVerdict,
-              existingScore: g.existingScore,
+          pendingList.querySelectorAll('.act-eval-open').forEach((btn) => {
+            const g = byKey.get(`${btn.dataset.source || ''}:${btn.dataset.groupId || ''}`);
+            if (!g) return;
+            btn.addEventListener('click', () => {
+              openEvalModal({
+                groupId: g.groupId,
+                source: g.source,
+                tenant: g.tenant,
+                incidentTitle: g.incidentTitle,
+                aiVerdict: g.aiVerdict,
+                aiModel: g.aiModel,
+                aiReasoning: g.aiReasoning,
+                existingVerdict: g.existingAnalystVerdict,
+                existingScore: g.existingScore,
+              });
             });
           });
-          pendingList.appendChild(row);
         }
       }
     }
@@ -1962,62 +1904,39 @@
     const hBody = $('#eval-history-tbody');
     const hEmpty = $('#eval-history-empty');
     if (hBody && hEmpty) {
-      hBody.innerHTML = '';
       const entries = Array.isArray(data.items) ? data.items : [];
       if (!entries.length) {
+        hBody.innerHTML = '';
         hEmpty.hidden = false;
       } else {
         hEmpty.hidden = true;
-        for (const ev of entries) {
-          const aiMeta = VERDICT_META[ev.aiVerdict] || VERDICT_META.NEEDS_REVIEW;
-          const anMeta = VERDICT_META[ev.analystVerdict] || VERDICT_META.NEEDS_REVIEW;
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td class="mono">${B.esc(B.fmtWib(ev.updatedAt || ev.createdAt))}</td>
-            <td>
-              <div><span class="chip mode-reporting">${B.esc(ev.tenant || '—')}</span> <strong>${B.esc(ev.incidentTitle || '—')}</strong></div>
-              <div class="field-hint mono">Rule: ${B.esc((ev.ruleIds || []).join(', ') || '—')} · ${ev.alertCount || 0} alert</div>
-            </td>
-            <td class="mono">${B.esc(ev.aiModel || '—')}</td>
-            <td>
-              <span class="chip ${aiMeta.cls}">${B.esc(aiMeta.label)}</span>
-              <span> → </span>
-              <span class="chip ${anMeta.cls}">${B.esc(anMeta.label)}</span>
-            </td>
-            <td>
-              <span class="eval-score-badge">${ev.score}/5</span>
-              <span class="eval-status-badge ${ev.isCorrect ? 'is-ok' : 'is-fix'}">${ev.isCorrect ? 'Tepat' : 'Dikoreksi'}</span>
-            </td>
-            <td>
-              <div>${B.esc(ev.note || '—')}</div>
-              <div class="field-hint">Oleh: ${B.esc(ev.evaluatedBy || 'analis')}</div>
-            </td>
-            <td>
-              <button type="button" class="btn danger btn-xs act-eval-del">Hapus</button>
-            </td>
-          `;
-          wireDoubleConfirm($('.act-eval-del', tr), 'Konfirmasi Hapus', async () => {
-            try {
-              const delRes = await B.apiFetch(`/api/triage/evaluations/${encodeURIComponent(ev.id)}`, { method: 'DELETE' });
-              if (delRes?.evaluations) {
-                triageState.evaluationsData = delRes.evaluations;
-                renderEvaluationsView(delRes.evaluations);
-              } else {
-                fetchEvaluations(true);
+        if (typeof data.ssr?.historyRowsHtml === 'string') {
+          hBody.innerHTML = data.ssr.historyRowsHtml;
+          hBody.querySelectorAll('.act-eval-del').forEach((btn) => {
+            const evalId = btn.dataset.evalId || '';
+            if (!evalId) return;
+            wireDoubleConfirm(btn, 'Konfirmasi Hapus', async () => {
+              try {
+                const delRes = await B.apiFetch(`/api/triage/evaluations/${encodeURIComponent(evalId)}?ssr=1`, { method: 'DELETE' });
+                if (delRes?.evaluations) {
+                  triageState.evaluationsData = delRes.evaluations;
+                  renderEvaluationsView(delRes.evaluations);
+                } else {
+                  fetchEvaluations(true);
+                }
+                B.toast({ type: 'info', title: 'Data penilaian dihapus' });
+              } catch (err) {
+                B.toast({ type: 'error', title: 'Gagal menghapus penilaian', body: err.message });
               }
-              B.toast({ type: 'info', title: 'Data penilaian dihapus' });
-            } catch (err) {
-              B.toast({ type: 'error', title: 'Gagal menghapus penilaian', body: err.message });
-            }
+            });
           });
-          hBody.appendChild(tr);
         }
       }
     }
   }
 
   async function fetchEvaluations(silent = false) {
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ ssr: '1' });
     const model = ($('#eval-filter-model')?.value || '').trim();
     const tenant = ($('#eval-filter-tenant')?.value || '').trim();
     const status = ($('#eval-filter-status')?.value || '').trim();
@@ -2071,7 +1990,7 @@
   }
 
   async function submitEvaluation(payload) {
-    const res = await B.apiFetch('/api/triage/evaluations', {
+    const res = await B.apiFetch('/api/triage/evaluations?ssr=1', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -5327,8 +5246,8 @@
     populateTriageTenantSelect($('#trghist-filter-tenant'), data?.tenants || []);
 
     const items = data?.items || [];
-    listEl.innerHTML = '';
     if (!items.length) {
+      listEl.innerHTML = '';
       listEl.hidden = true;
       emptyEl.hidden = false;
       return;
@@ -5336,77 +5255,63 @@
     listEl.hidden = false;
     emptyEl.hidden = true;
 
-    for (const entry of items) {
-      const ids = entry.wazuh_alert_ids || [];
-      const dql = '_id:(' + ids.map((id) => `"${id}"`).join(' OR ') + ')';
-      const vMeta = VERDICT_META[entry.ai_verdict] || { label: entry.ai_verdict || 'Manual', cls: '' };
+    if (typeof data?.ssr?.cardsHtml === 'string') {
+      listEl.innerHTML = data.ssr.cardsHtml;
+      const byId = new Map(items.map((entry) => [entry.history_id, entry]));
 
-      const card = document.createElement('article');
-      card.className = 'triage-card';
-      card.innerHTML = `
-        <div class="triage-card-head">
-          <div class="triage-card-badges">
-            <span class="chip mode-reporting">${B.esc(entry.tenant || '—')}</span>
-            <span class="chip ${vMeta.cls}">${B.esc(vMeta.label)}</span>
-            ${entry.iris_case_id ? `<span class="chip mono">IRIS ${B.esc(entry.iris_case_id)}</span>` : ''}
-            <span class="chip">${B.esc(entry.alert_count || ids.length)} alert</span>
-          </div>
-          <div class="triage-card-time">
-            <span>${B.esc(B.fmtWib(entry.created_at))}</span>
-            ${entry.created_by ? `<span>· ${B.esc(entry.created_by)}</span>` : ''}
-          </div>
-        </div>
-
-        <h3 class="triage-card-title">${B.esc(entry.incident_title || 'Security Incident')}</h3>
-
-        <div class="approval-kv-row">
-          <span class="approval-kv-item"><strong>Agent:</strong> ${B.esc((entry.agents || []).join(', ') || '—')}</span>
-          <span class="approval-kv-item"><strong>IP Sumber:</strong> <span class="mono">${B.esc((entry.source_ips || []).join(', ') || '—')}</span></span>
-          <span class="approval-kv-item"><strong>Rule ID:</strong> <span class="mono">${B.esc((entry.rule_ids || []).join(', ') || '—')}</span></span>
-        </div>
-
-        <div class="approval-summary-box mono">${B.esc(ids.join(', ') || '—')}</div>
-
-        <div class="triage-card-actions">
-          <button type="button" class="btn ghost btn-xs act-hist-copy-ids">Copy Alert IDs</button>
-          <button type="button" class="btn ghost btn-xs act-hist-copy-dql">Copy Wazuh DQL Query</button>
-          <button type="button" class="btn primary btn-xs act-hist-fetch-wazuh">Cek Detail di Wazuh</button>
-        </div>
-      `;
-
-      $('.act-hist-copy-ids', card)?.addEventListener('click', () => B.copyText(ids.join(', '), 'Wazuh Alert IDs'));
-      $('.act-hist-copy-dql', card)?.addEventListener('click', () => B.copyText(dql, 'Wazuh DQL Query'));
-      $('.act-hist-fetch-wazuh', card)?.addEventListener('click', async () => {
-        try {
-          const res = await B.apiFetch('/api/triage/history/' + encodeURIComponent(entry.history_id) + '/fetch-wazuh', {
-            method: 'POST',
-            body: '{}',
-          });
-          openAlertInspector({
-            source: 'history',
-            returnView: 'triage-history',
-            title: entry.incident_title || `Audit Triage (${entry.tenant})`,
-            tenant: entry.tenant,
-            badges: [
-              { text: entry.tenant || '—', cls: 'mode-reporting' },
-              { text: vMeta.label, cls: vMeta.cls },
-              ...(entry.iris_case_id ? [{ text: `IRIS ${entry.iris_case_id}`, cls: 'mono' }] : []),
-            ],
-            alerts: res.alerts || [],
-          });
-        } catch (err) {
-          B.toast({ type: 'error', title: 'Gagal menarik detail dari Wazuh', body: err.message });
-        }
+      listEl.querySelectorAll('.act-hist-copy-ids').forEach((btn) => {
+        const entry = byId.get(btn.dataset.historyId || '');
+        if (!entry) return;
+        btn.addEventListener('click', () => {
+          const ids = entry.wazuh_alert_ids || [];
+          B.copyText(ids.join(', '), 'Wazuh Alert IDs');
+        });
       });
 
-      listEl.appendChild(card);
+      listEl.querySelectorAll('.act-hist-copy-dql').forEach((btn) => {
+        const entry = byId.get(btn.dataset.historyId || '');
+        if (!entry) return;
+        btn.addEventListener('click', () => {
+          const ids = entry.wazuh_alert_ids || [];
+          const dql = '_id:(' + ids.map((id) => `"${id}"`).join(' OR ') + ')';
+          B.copyText(dql, 'Wazuh DQL Query');
+        });
+      });
+
+      listEl.querySelectorAll('.act-hist-fetch-wazuh').forEach((btn) => {
+        const entry = byId.get(btn.dataset.historyId || '');
+        if (!entry) return;
+        const vMeta = VERDICT_META[entry.ai_verdict] || { label: entry.ai_verdict || 'Manual', cls: '' };
+        btn.addEventListener('click', async () => {
+          try {
+            const res = await B.apiFetch('/api/triage/history/' + encodeURIComponent(entry.history_id) + '/fetch-wazuh', {
+              method: 'POST',
+              body: '{}',
+            });
+            openAlertInspector({
+              source: 'history',
+              returnView: 'triage-history',
+              title: entry.incident_title || `Audit Triage (${entry.tenant})`,
+              tenant: entry.tenant,
+              badges: [
+                { text: entry.tenant || '—', cls: 'mode-reporting' },
+                { text: vMeta.label, cls: vMeta.cls },
+                ...(entry.iris_case_id ? [{ text: `IRIS ${entry.iris_case_id}`, cls: 'mono' }] : []),
+              ],
+              alerts: res.alerts || [],
+            });
+          } catch (err) {
+            B.toast({ type: 'error', title: 'Gagal menarik detail dari Wazuh', body: err.message });
+          }
+        });
+      });
     }
   }
 
   async function fetchTriageHistory(silent = false) {
     const tenant = $('#trghist-filter-tenant')?.value || '';
     const q = ($('#trghist-search')?.value || '').trim();
-    const params = new URLSearchParams({ tenant, q });
+    const params = new URLSearchParams({ tenant, q, ssr: '1' });
     try {
       const data = await B.apiFetch('/api/triage/history?' + params.toString());
       triageState.historyData = data;
