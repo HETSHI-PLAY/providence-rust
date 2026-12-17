@@ -4,7 +4,7 @@ use laravel::container::Inject;
 use laravel::http::{HeaderValue, Json, Request, Response, StatusCode, header};
 use serde_json::{Value, json};
 
-use crate::http::handlers::{app_error_response, json_ok, parse_json_value};
+use crate::http::handlers::{app_error_response, is_request_https, json_ok, parse_json_value};
 use crate::http::middleware::CurrentUser;
 use crate::services::auth_store::{
     AuthStore, build_clear_session_cookie, build_session_cookie, extract_session_token,
@@ -63,9 +63,10 @@ pub async fn login(auth: Inject<Arc<AuthStore>>, request: Request) -> Response {
         .map(ToOwned::to_owned);
     let client_ip = forwarded.unwrap_or_else(|| request.ip().to_string());
 
+    let cookie_secure = auth.effective_cookie_secure(is_request_https(&request));
     match auth.login(username, password, ua, &client_ip).await {
         Ok(res) => {
-            let cookie_val = build_session_cookie(&res.token, res.max_age_sec, auth.cookie_secure);
+            let cookie_val = build_session_cookie(&res.token, res.max_age_sec, cookie_secure);
             let mut resp = Response::new((
                 StatusCode::OK,
                 Json(json!({
@@ -86,7 +87,7 @@ pub async fn logout(auth: Inject<Arc<AuthStore>>, request: Request) -> Response 
     if let Some(token) = extract_session_token(request.headers()) {
         let _ = auth.logout(&token).await;
     }
-    let clear_val = build_clear_session_cookie(auth.cookie_secure);
+    let clear_val = build_clear_session_cookie(auth.effective_cookie_secure(is_request_https(&request)));
     let mut resp = Response::new((StatusCode::OK, Json(json!({ "ok": true }))));
     if let Ok(hv) = HeaderValue::from_str(&clear_val) {
         resp.headers_mut().append(header::SET_COOKIE, hv);

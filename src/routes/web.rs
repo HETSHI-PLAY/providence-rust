@@ -6,6 +6,7 @@ pub fn routes(route: &mut Router) {
     route.any("/", assets::index);
     route.any("/index.html", assets::index);
     route.any("/triage", assets::index);
+    route.any("/monitor", assets::index);
     route.any("/batch-24h", assets::index);
     route.any("/live", assets::index);
     route.any("/history", assets::index);

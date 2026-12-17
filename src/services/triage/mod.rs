@@ -1,6 +1,7 @@
 pub mod batch24h;
 pub mod grouping;
 pub mod history;
+pub mod lanes;
 pub mod models;
 pub mod persistence;
 pub mod polling;
@@ -39,14 +40,17 @@ use crate::services::triage::history::{
     HandoffBuildInput, PromoteRequest, build_handoff_and_history, collect_alerts_for_promote,
     prune_handoffs,
 };
+use crate::services::triage::lanes::{LaneRouteOptions, route_and_aggregate_lanes};
 use crate::services::triage::models::{
     AiEvalConfusion, AiEvalModelRow, AiEvalPendingGroup, AiEvalQuery, AiEvalSummary,
     AiEvaluationEntry, AiEvaluationsResponse, AppError, Batch24hJob, Batch24hSnapshot,
     Batch24hState, CaseHistoryEntry, ClientServerConfig, DEFAULT_SYSTEM_PROMPT, DipteraConfig,
-    EmbeddingDedupDetailResponse, EmbeddingDedupEntry, ExcludedRuleHit, ExclusionRule,
-    GroupDetailResponse, HandoffPayload, HistoryQuery, IpIntelConfig, IpIntelSummary,
-    LEGACY_DEFAULT_SYSTEM_PROMPT, LiveFeedItem, LiveFeedQuery, LiveFeedResponse, MAX_ACTIVE_GROUPS,
+    DivertedGroupDetailResponse, DivertedGroupEntry, EmbeddingDedupDetailResponse,
+    EmbeddingDedupEntry, ExcludedRuleHit, ExclusionRule, GroupDetailResponse, HandoffPayload,
+    HistoryQuery, IpIntelConfig, IpIntelSummary, LEGACY_DEFAULT_SYSTEM_PROMPT, LaneDailyStat,
+    LaneRoutingConfig, LiveFeedItem, LiveFeedQuery, LiveFeedResponse, MAX_ACTIVE_GROUPS,
     MAX_AI_EVALUATIONS, MAX_CASE_HISTORY, MAX_DEDUP_ENTRIES, MAX_DEDUP_SAMPLE_ALERTS,
+    MAX_DIVERTED_ENTRIES, MAX_DIVERTED_SAMPLE_ALERTS, MAX_LANE_DAILY_DAYS,
     MAX_PRE_DROPPED_ENTRIES, MAX_PRE_DROPPED_SAMPLE_ALERTS, MAX_SEEN_IDS, OllamaConfig, PollWindow,
     PreDroppedDetailResponse, PreDroppedEntry, PreScoringConfig, QueueFilters, QueueSnapshot,
     ServerConfig, StatsSummary, StatsVerdicts, StoredHandoff, TenantStatRow, TriageGroup,
@@ -241,6 +245,7 @@ impl TriageEngine {
                 ..IpIntelConfig::default()
             },
             pre_scoring: PreScoringConfig::default(),
+            lane_routing: LaneRoutingConfig::default(),
             exclusion_rules: default_exclusion_rules(),
             updated_at: None,
         });
@@ -523,7 +528,7 @@ impl TriageEngine {
             }
             if let Some(dip) = obj.get("diptera").and_then(Value::as_object) {
                 if let Some(u) = dip.get("url").and_then(Value::as_str) {
-                    next_cfg.diptera.url = u.trim().trim_end_matches('/').to_owned();
+                    next_cfg.diptera.url = validate_http_url_optional(u, "Diptera URL", true)?;
                 }
                 if let Some(ws) = dip.get("defaultWorkspace").and_then(Value::as_str) {
                     let s = ws.trim();
@@ -547,8 +552,12 @@ impl TriageEngine {
                 next_cfg.known_tenants = tenants;
             }
             if let Some(w) = obj.get("wazuh").and_then(Value::as_object) {
+                let prev_wazuh_url = next_cfg.wazuh.url.clone();
+                let mut url_changed = false;
                 if let Some(u) = w.get("url").and_then(Value::as_str) {
-                    next_cfg.wazuh.url = u.trim().trim_end_matches('/').to_owned();
+                    let clean_url = validate_http_url_optional(u, "Wazuh URL", false)?;
+                    url_changed = !clean_url.is_empty() && !same_url_origin(&prev_wazuh_url, &clean_url);
+                    next_cfg.wazuh.url = clean_url;
                 }
                 if let Some(ip) = w.get("indexPattern").and_then(Value::as_str) {
                     let s = ip.trim();
@@ -565,6 +574,8 @@ impl TriageEngine {
                     && !p.is_empty()
                 {
                     next_cfg.wazuh.password = p.to_owned();
+                } else if url_changed {
+                    next_cfg.wazuh.password.clear();
                 }
                 if let Some(b) = w.get("allowSelfSigned").and_then(Value::as_bool) {
                     next_cfg.wazuh.allow_self_signed = b;
@@ -614,9 +625,9 @@ impl TriageEngine {
             }
             if let Some(o) = obj.get("ollama").and_then(Value::as_object) {
                 if let Some(u) = o.get("baseUrl").and_then(Value::as_str) {
-                    let s = u.trim().trim_end_matches('/');
-                    if !s.is_empty() {
-                        next_cfg.ollama.base_url = s.to_owned();
+                    let clean = validate_http_url_optional(u, "Ollama URL", false)?;
+                    if !clean.is_empty() {
+                        next_cfg.ollama.base_url = clean;
                     }
                 }
                 if let Some(m) = o.get("model").and_then(Value::as_str) {
@@ -684,6 +695,8 @@ impl TriageEngine {
 
             let mut clear_ip_intel_cache = false;
             if let Some(ip_obj) = obj.get("ipIntel").and_then(Value::as_object) {
+                let prev_pg_host = next_cfg.ip_intel.pg_host.clone();
+                let prev_pg_port = next_cfg.ip_intel.pg_port;
                 if let Some(v) = ip_obj.get("enabled").and_then(Value::as_bool) {
                     next_cfg.ip_intel.enabled = v;
                 }
@@ -694,7 +707,8 @@ impl TriageEngine {
                     }
                 }
                 if let Some(v) = ip_obj.get("sidecarUrl").and_then(Value::as_str) {
-                    next_cfg.ip_intel.sidecar_url = v.trim().trim_end_matches('/').to_owned();
+                    next_cfg.ip_intel.sidecar_url =
+                        validate_http_url_optional(v, "IP Intel Sidecar URL", false)?;
                 }
                 if let Some(v) = ip_obj.get("pgHost").and_then(Value::as_str) {
                     next_cfg.ip_intel.pg_host = v.trim().to_owned();
@@ -708,10 +722,18 @@ impl TriageEngine {
                 if let Some(v) = ip_obj.get("pgUser").and_then(Value::as_str) {
                     next_cfg.ip_intel.pg_user = v.trim().to_owned();
                 }
+                let pg_changed = !same_pg_endpoint(
+                    &prev_pg_host,
+                    prev_pg_port,
+                    &next_cfg.ip_intel.pg_host,
+                    next_cfg.ip_intel.pg_port,
+                );
                 if let Some(v) = ip_obj.get("pgPassword").and_then(Value::as_str)
                     && !v.is_empty()
                 {
                     next_cfg.ip_intel.pg_password = v.to_owned();
+                } else if pg_changed {
+                    next_cfg.ip_intel.pg_password.clear();
                 }
                 if let Some(v) = ip_obj.get("pgSslMode").and_then(Value::as_str) {
                     let norm = v.trim().to_ascii_lowercase();
@@ -768,6 +790,25 @@ impl TriageEngine {
                 if let Some(v) = ps_obj.get("weightIocMatch").and_then(Value::as_i64) {
                     next_cfg.pre_scoring.weight_ioc_match = (v as i32).clamp(-20, 20);
                 }
+                if let Some(v) = ps_obj.get("weightIpSuspicious").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.weight_ip_suspicious = (v as i32).clamp(-20, 20);
+                }
+                if let Some(v) = ps_obj.get("ipIntelHighThreshold").and_then(Value::as_i64) {
+                    next_cfg.pre_scoring.ip_intel_high_threshold = v.clamp(1, 100);
+                    if next_cfg.pre_scoring.ip_intel_suspicious_threshold
+                        > next_cfg.pre_scoring.ip_intel_high_threshold
+                    {
+                        next_cfg.pre_scoring.ip_intel_suspicious_threshold =
+                            next_cfg.pre_scoring.ip_intel_high_threshold;
+                    }
+                }
+                if let Some(v) = ps_obj
+                    .get("ipIntelSuspiciousThreshold")
+                    .and_then(Value::as_i64)
+                {
+                    let max_s = next_cfg.pre_scoring.ip_intel_high_threshold.clamp(1, 100);
+                    next_cfg.pre_scoring.ip_intel_suspicious_threshold = v.clamp(1, max_s);
+                }
                 if let Some(v) = ps_obj.get("weightMitrePriority").and_then(Value::as_i64) {
                     next_cfg.pre_scoring.weight_mitre_priority = (v as i32).clamp(-20, 20);
                 }
@@ -798,8 +839,13 @@ impl TriageEngine {
                 if let Some(v) = ps_obj.get("mispEnabled").and_then(Value::as_bool) {
                     next_cfg.pre_scoring.misp_enabled = v;
                 }
+                let prev_misp_url = next_cfg.pre_scoring.misp_url.clone();
+                let mut misp_url_changed = false;
                 if let Some(v) = ps_obj.get("mispUrl").and_then(Value::as_str) {
-                    next_cfg.pre_scoring.misp_url = v.trim().trim_end_matches('/').to_owned();
+                    let clean_misp = validate_http_url_optional(v, "MISP URL", false)?;
+                    misp_url_changed =
+                        !clean_misp.is_empty() && !same_url_origin(&prev_misp_url, &clean_misp);
+                    next_cfg.pre_scoring.misp_url = clean_misp;
                 }
                 if ps_obj
                     .get("clearMispApiKey")
@@ -811,6 +857,8 @@ impl TriageEngine {
                     && !v.trim().is_empty()
                 {
                     next_cfg.pre_scoring.misp_api_key = v.trim().to_owned();
+                } else if misp_url_changed {
+                    next_cfg.pre_scoring.misp_api_key.clear();
                 }
                 if let Some(v) = ps_obj.get("mispAllowSelfSigned").and_then(Value::as_bool) {
                     next_cfg.pre_scoring.misp_allow_self_signed = v;
@@ -836,6 +884,78 @@ impl TriageEngine {
             }
             if clear_misp_cache {
                 self.misp.clear_cache().await;
+            }
+
+            if let Some(lr_obj) = obj.get("laneRouting").and_then(Value::as_object) {
+                let parse_rule_vec = |val: &Value| -> Vec<String> {
+                    match val {
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(|v| match v {
+                                Value::String(s) => Some(s.trim().to_owned()),
+                                Value::Number(n) => Some(n.to_string()),
+                                _ => None,
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        Value::String(s) => s
+                            .split(|c: char| c == ',' || c == '\n' || c.is_whitespace())
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                };
+                if let Some(v) = lr_obj.get("enabled").and_then(Value::as_bool) {
+                    next_cfg.lane_routing.enabled = v;
+                }
+                if let Some(v) = lr_obj.get("divertVulnRuleIds") {
+                    next_cfg.lane_routing.divert_vuln_rule_ids = parse_rule_vec(v);
+                }
+                if let Some(v) = lr_obj.get("divertAgentHealthRuleIds") {
+                    next_cfg.lane_routing.divert_agent_health_rule_ids = parse_rule_vec(v);
+                }
+                if let Some(v) = lr_obj.get("lane2WebVolumeRuleIds") {
+                    next_cfg.lane_routing.lane2_web_volume_rule_ids = parse_rule_vec(v);
+                }
+                if let Some(v) = lr_obj.get("lane3HostContextRuleIds") {
+                    next_cfg.lane_routing.lane3_host_context_rule_ids = parse_rule_vec(v);
+                }
+                if let Some(v) = lr_obj.get("dpkgRuleIds") {
+                    next_cfg.lane_routing.dpkg_rule_ids = parse_rule_vec(v);
+                }
+                if let Some(v) = lr_obj.get("lane4AttackRuleIds") {
+                    next_cfg.lane_routing.lane4_attack_rule_ids = parse_rule_vec(v);
+                }
+                let mut touched_policy_lists = false;
+                if let Some(v) = lr_obj.get("officialNoiseRuleIds") {
+                    next_cfg.lane_routing.official_noise_rule_ids = parse_rule_vec(v);
+                    touched_policy_lists = true;
+                }
+                if let Some(v) = lr_obj.get("alwaysReportRuleIds") {
+                    next_cfg.lane_routing.always_report_rule_ids = parse_rule_vec(v);
+                    touched_policy_lists = true;
+                }
+                let prev_approver = next_cfg.lane_routing.approved_by.clone();
+                if let Some(v) = lr_obj.get("approvedBy").and_then(Value::as_str) {
+                    next_cfg.lane_routing.approved_by = v.trim().to_owned();
+                }
+                if !next_cfg.lane_routing.approved_by.is_empty()
+                    && (next_cfg.lane_routing.approved_by != prev_approver
+                        || touched_policy_lists
+                        || next_cfg.lane_routing.approved_at.is_none())
+                {
+                    next_cfg.lane_routing.approved_at = Some(now_iso());
+                } else if next_cfg.lane_routing.approved_by.is_empty() {
+                    next_cfg.lane_routing.approved_at = None;
+                }
+                if let Some(v) = lr_obj.get("neuropetraAutoPass").and_then(Value::as_bool) {
+                    next_cfg.lane_routing.neuropetra_auto_pass = v;
+                }
+                if let Some(v) = lr_obj.get("tzOffsetMinutes").and_then(Value::as_i64) {
+                    next_cfg.lane_routing.tz_offset_minutes = (v as i32).clamp(-720, 840);
+                }
             }
 
             next_cfg.updated_at = Some(now_iso());
@@ -869,10 +989,14 @@ impl TriageEngine {
 
     pub async fn test_wazuh(&self, override_cfg: Option<Value>) -> Result<TestWazuhResult, AppError> {
         let mut w = self.config.read().await.wazuh.clone();
+        let saved_url = w.url.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("wazuh").and_then(Value::as_object).unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(u) = inner.get("url").and_then(Value::as_str) {
-                w.url = u.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(u, "Wazuh URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_url, &clean);
+                w.url = clean;
             }
             if let Some(ip) = inner.get("indexPattern").and_then(Value::as_str)
                 && !ip.trim().is_empty()
@@ -886,6 +1010,8 @@ impl TriageEngine {
                 && !p.is_empty()
             {
                 w.password = p.to_owned();
+            } else if url_changed {
+                w.password.clear();
             }
             if let Some(b) = inner.get("allowSelfSigned").and_then(Value::as_bool) {
                 w.allow_self_signed = b;
@@ -899,11 +1025,15 @@ impl TriageEngine {
             let cfg = self.config.read().await;
             cfg.wazuh.clone()
         };
+        let saved_url = wazuh_cfg.url.clone();
         let mut override_known: Vec<String> = Vec::new();
         if let Some(ov) = override_body.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("wazuh").and_then(Value::as_object).unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(u) = inner.get("url").and_then(Value::as_str) {
-                wazuh_cfg.url = u.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(u, "Wazuh URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_url, &clean);
+                wazuh_cfg.url = clean;
             }
             if let Some(ip) = inner.get("indexPattern").and_then(Value::as_str)
                 && !ip.trim().is_empty()
@@ -917,6 +1047,8 @@ impl TriageEngine {
                 && !p.is_empty()
             {
                 wazuh_cfg.password = p.to_owned();
+            } else if url_changed {
+                wazuh_cfg.password.clear();
             }
             if let Some(b) = inner.get("allowSelfSigned").and_then(Value::as_bool) {
                 wazuh_cfg.allow_self_signed = b;
@@ -1150,10 +1282,11 @@ impl TriageEngine {
         let mut o = self.config.read().await.ollama.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("ollama").and_then(Value::as_object).unwrap_or(&ov);
-            if let Some(u) = inner.get("baseUrl").and_then(Value::as_str)
-                && !u.trim().is_empty()
-            {
-                o.base_url = u.trim().trim_end_matches('/').to_owned();
+            if let Some(u) = inner.get("baseUrl").and_then(Value::as_str) {
+                let clean = validate_http_url_optional(u, "Ollama URL", false)?;
+                if !clean.is_empty() {
+                    o.base_url = clean;
+                }
             }
             if let Some(m) = inner.get("model").and_then(Value::as_str)
                 && !m.trim().is_empty()
@@ -1174,6 +1307,8 @@ impl TriageEngine {
         override_cfg: Option<Value>,
     ) -> Result<TestIpIntelResult, AppError> {
         let mut c = self.config.read().await.ip_intel.clone();
+        let saved_pg_host = c.pg_host.clone();
+        let saved_pg_port = c.pg_port;
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov.get("ipIntel").and_then(Value::as_object).unwrap_or(&ov);
             if let Some(v) = inner.get("enabled").and_then(Value::as_bool) {
@@ -1186,7 +1321,7 @@ impl TriageEngine {
                 }
             }
             if let Some(v) = inner.get("sidecarUrl").and_then(Value::as_str) {
-                c.sidecar_url = v.trim().trim_end_matches('/').to_owned();
+                c.sidecar_url = validate_http_url_optional(v, "IP Intel Sidecar URL", false)?;
             }
             if let Some(v) = inner.get("pgHost").and_then(Value::as_str) {
                 c.pg_host = v.trim().to_owned();
@@ -1200,10 +1335,14 @@ impl TriageEngine {
             if let Some(v) = inner.get("pgUser").and_then(Value::as_str) {
                 c.pg_user = v.trim().to_owned();
             }
+            let pg_changed =
+                !same_pg_endpoint(&saved_pg_host, saved_pg_port, &c.pg_host, c.pg_port);
             if let Some(v) = inner.get("pgPassword").and_then(Value::as_str)
                 && !v.is_empty()
             {
                 c.pg_password = v.to_owned();
+            } else if pg_changed {
+                c.pg_password.clear();
             }
             if let Some(v) = inner.get("pgSslMode").and_then(Value::as_str) {
                 let norm = v.trim().to_ascii_lowercase();
@@ -1220,18 +1359,24 @@ impl TriageEngine {
 
     pub async fn test_misp(&self, override_cfg: Option<Value>) -> Result<TestMispResult, AppError> {
         let mut cfg = self.config.read().await.pre_scoring.clone();
+        let saved_misp_url = cfg.misp_url.clone();
         if let Some(ov) = override_cfg.and_then(|v| v.as_object().cloned()) {
             let inner = ov
                 .get("preScoring")
                 .and_then(Value::as_object)
                 .unwrap_or(&ov);
+            let mut url_changed = false;
             if let Some(v) = inner.get("mispUrl").and_then(Value::as_str) {
-                cfg.misp_url = v.trim().trim_end_matches('/').to_owned();
+                let clean = validate_http_url_optional(v, "MISP URL", false)?;
+                url_changed = !clean.is_empty() && !same_url_origin(&saved_misp_url, &clean);
+                cfg.misp_url = clean;
             }
             if let Some(v) = inner.get("mispApiKey").and_then(Value::as_str)
                 && !v.trim().is_empty()
             {
                 cfg.misp_api_key = v.trim().to_owned();
+            } else if url_changed {
+                cfg.misp_api_key.clear();
             }
             if let Some(v) = inner.get("mispAllowSelfSigned").and_then(Value::as_bool) {
                 cfg.misp_allow_self_signed = v;
@@ -1313,19 +1458,22 @@ impl TriageEngine {
         &self,
         url_override: Option<&str>,
         workspace_override: Option<&str>,
+        request_host: Option<&str>,
     ) -> Result<Value, AppError> {
         let cfg = self.config.read().await.diptera.clone();
-        let raw_url = url_override.unwrap_or(&cfg.url).trim().trim_end_matches('/');
+        let raw_input = url_override.unwrap_or(&cfg.url);
+        let raw_url = validate_http_url_optional(raw_input, "Diptera URL", true)?;
         if raw_url.is_empty() {
             return Err(AppError::bad_request("URL Diptera belum dikonfigurasi."));
         }
+        let resolved_url = resolve_dynamic_diptera_url(&raw_url, request_host);
         let ws = workspace_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&cfg.default_workspace);
         let started = now_ms();
-        let health_url = format!("{raw_url}/api/health");
-        let fallback_url = format!("{raw_url}/healthz");
+        let health_url = format!("{resolved_url}/api/health");
+        let fallback_url = format!("{resolved_url}/healthz");
 
         let resp = match request_json(&health_url, reqwest::Method::GET, None, false, 8_000, None)
             .await
@@ -1338,7 +1486,7 @@ impl TriageEngine {
 
         Ok(json!({
             "ok": true,
-            "url": raw_url,
+            "url": resolved_url,
             "workspace": ws,
             "status": resp.0,
             "latencyMs": (now_ms() - started).max(0),
@@ -1359,6 +1507,7 @@ impl TriageEngine {
             ai_model: cfg.ollama.model.clone(),
             active_tenant: st.worker_status.active_tenant.clone(),
             fetched_count: st.worker_status.fetched_count,
+            skipped_seen_count: st.worker_status.skipped_seen_count,
             excluded_count: st.worker_status.excluded_count,
             candidate_count: st.worker_status.candidate_count,
             analyzed_count: st.worker_status.analyzed_count,
@@ -1374,6 +1523,14 @@ impl TriageEngine {
             pre_direct_count: st.worker_status.pre_direct_count,
             pre_dropped_count: st.worker_status.pre_dropped_count,
             embedding_dedup_saved: st.worker_status.embedding_dedup_saved,
+            lane_routing_active: cfg.lane_routing.enabled,
+            diverted_a_count: st.worker_status.diverted_a_count,
+            diverted_b_count: st.worker_status.diverted_b_count,
+            lane_1_count: st.worker_status.lane_1_count,
+            lane_2_count: st.worker_status.lane_2_count,
+            lane_3_count: st.worker_status.lane_3_count,
+            lane_4_count: st.worker_status.lane_4_count,
+            lane_groups_count: st.worker_status.lane_groups_count,
             next_poll_at: st.worker_status.next_poll_at.clone(),
             worker_enabled: cfg.worker_enabled,
             ai_enabled: cfg.ai_enabled,
@@ -1772,6 +1929,47 @@ impl TriageEngine {
         });
         embedding_dedup_entries.truncate(100);
 
+        let mut diverted_vuln_groups: Vec<DivertedGroupEntry> = st
+            .diverted_vuln_groups
+            .values()
+            .cloned()
+            .map(|mut e| {
+                e.sample_count = e.sample_alerts.len().max(e.sample_count);
+                e.sample_alerts.clear();
+                e
+            })
+            .collect();
+        diverted_vuln_groups.sort_by(|a, b| {
+            b.bucket_label
+                .cmp(&a.bucket_label)
+                .then_with(|| b.alert_count.cmp(&a.alert_count))
+                .then_with(|| a.agent.cmp(&b.agent))
+        });
+        diverted_vuln_groups.truncate(150);
+
+        let mut diverted_agent_health_groups: Vec<DivertedGroupEntry> = st
+            .diverted_agent_health_groups
+            .values()
+            .cloned()
+            .map(|mut e| {
+                e.sample_count = e.sample_alerts.len().max(e.sample_count);
+                e.sample_alerts.clear();
+                e
+            })
+            .collect();
+        diverted_agent_health_groups.sort_by(|a, b| {
+            b.bucket_label
+                .cmp(&a.bucket_label)
+                .then_with(|| b.alert_count.cmp(&a.alert_count))
+                .then_with(|| a.agent.cmp(&b.agent))
+        });
+        diverted_agent_health_groups.truncate(150);
+
+        let mut lane_daily_stats: Vec<LaneDailyStat> =
+            st.lane_daily_stats.values().cloned().collect();
+        lane_daily_stats.sort_by(|a, b| b.date.cmp(&a.date));
+        lane_daily_stats.truncate(MAX_LANE_DAILY_DAYS);
+
         let dismissed_alerts = st.dismissed_alert_ids.len();
         let ai_triaged_alerts = active_queue_alerts + case_alerts + dismissed_alerts;
         let total_handled_alerts = ai_triaged_alerts + excluded_alerts + pre_dropped_alerts;
@@ -1809,6 +2007,10 @@ impl TriageEngine {
             top_excluded_rules,
             pre_dropped_entries,
             embedding_dedup_entries,
+            lane_routing_enabled: cfg.lane_routing.enabled,
+            diverted_vuln_groups,
+            diverted_agent_health_groups,
+            lane_daily_stats,
             worker_enabled: cfg.worker_enabled,
             ai_enabled: cfg.ai_enabled,
             worker_status,
@@ -2318,6 +2520,7 @@ impl TriageEngine {
             st.worker_status.ai_model = cfg.ollama.model.clone();
             st.worker_status.active_tenant.clear();
             st.worker_status.fetched_count = 0;
+            st.worker_status.skipped_seen_count = 0;
             st.worker_status.excluded_count = 0;
             st.worker_status.candidate_count = 0;
             st.worker_status.analyzed_count = 0;
@@ -2407,7 +2610,7 @@ impl TriageEngine {
 
         let live_cfg = self.config.read().await.clone();
         let fetched_count = wazuh_res.hits.len();
-        let (seen_ids, excluded_map_snap, existing_groups_snap, daily_baseline_snap) = {
+        let (seen_ids, excluded_map_snap, existing_groups_snap, daily_baseline_snap, lane4_snap, dpkg_snap) = {
             let st = self.state.read().await;
             let seen = collect_seen_ids(
                 &st.processed_alert_ids,
@@ -2420,35 +2623,104 @@ impl TriageEngine {
                 st.excluded_alert_map.clone(),
                 st.groups.clone(),
                 st.rule_agent_daily_counts.clone(),
+                st.lane4_ip_seen_24h.clone(),
+                st.host_dpkg_hourly.clone(),
             )
         };
 
-        let pre = pre_group_by_tenant(
-            &wazuh_res.hits,
-            PreGroupOptions {
-                skip_seen: true,
-                mutate_exclusions: true,
-                tenant_filter: "",
-                seen_ids: Some(seen_ids),
-                excluded_ids: Some(&excluded_map_snap),
-                tenant_mapping: &live_cfg.wazuh.tenant_mapping,
-                known_tenants: &live_cfg.known_tenants,
-                exclusion_rules: &live_cfg.exclusion_rules,
-            },
-        );
+        let (skipped_seen_count, excluded_count, by_tenant_buckets, newly_excluded, mut lane_out_opt) =
+            if live_cfg.lane_routing.enabled {
+                let l_out = route_and_aggregate_lanes(
+                    &wazuh_res.hits,
+                    LaneRouteOptions {
+                        skip_seen: true,
+                        tenant_filter: "",
+                        seen_ids: Some(seen_ids),
+                        excluded_ids: Some(&excluded_map_snap),
+                        tenant_mapping: &live_cfg.wazuh.tenant_mapping,
+                        known_tenants: &live_cfg.known_tenants,
+                        exclusion_rules: &live_cfg.exclusion_rules,
+                        lane_cfg: &live_cfg.lane_routing,
+                        existing_lane4_ips: &lane4_snap,
+                        existing_host_dpkg: &dpkg_snap,
+                        now_ms_val: now_ms(),
+                    },
+                );
+                (
+                    l_out.already_seen_count,
+                    l_out.excluded_count,
+                    l_out.by_tenant_buckets.clone(),
+                    l_out.newly_excluded.clone(),
+                    Some(l_out),
+                )
+            } else {
+                let pre = pre_group_by_tenant(
+                    &wazuh_res.hits,
+                    PreGroupOptions {
+                        skip_seen: true,
+                        mutate_exclusions: true,
+                        tenant_filter: "",
+                        seen_ids: Some(seen_ids),
+                        excluded_ids: Some(&excluded_map_snap),
+                        tenant_mapping: &live_cfg.wazuh.tenant_mapping,
+                        known_tenants: &live_cfg.known_tenants,
+                        exclusion_rules: &live_cfg.exclusion_rules,
+                    },
+                );
+                (
+                    pre.already_seen_count,
+                    pre.excluded_count,
+                    pre.by_tenant_buckets,
+                    pre.newly_excluded,
+                    None,
+                )
+            };
 
-        let candidate_count: usize = pre
-            .by_tenant_buckets
+        let candidate_count: usize = by_tenant_buckets
             .values()
             .flat_map(|m| m.values())
             .map(|c| c.alerts.len())
             .sum();
+        let (div_a_cnt, div_b_cnt, l1_cnt, l2_cnt, l3_cnt, l4_cnt, l_grp_cnt) =
+            if let Some(ref l_out) = lane_out_opt {
+                let da: usize = l_out.diverted_vuln.iter().map(|e| e.alert_count).sum();
+                let db: usize = l_out.diverted_health.iter().map(|e| e.alert_count).sum();
+                let mut c1 = 0usize;
+                let mut c2 = 0usize;
+                let mut c3 = 0usize;
+                let mut c4 = 0usize;
+                let mut gc = 0usize;
+                for tmap in by_tenant_buckets.values() {
+                    for cand in tmap.values() {
+                        gc += 1;
+                        let n = cand.alerts.len();
+                        match cand.lane.as_deref() {
+                            Some("lane_1") => c1 += n,
+                            Some("lane_2") => c2 += n,
+                            Some("lane_3") => c3 += n,
+                            Some("lane_4") => c4 += n,
+                            _ => {}
+                        }
+                    }
+                }
+                (da, db, c1, c2, c3, c4, gc)
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
 
         {
             let mut st = self.state.write().await;
             st.worker_status.fetched_count = fetched_count;
-            st.worker_status.excluded_count = pre.excluded_count;
+            st.worker_status.skipped_seen_count = skipped_seen_count;
+            st.worker_status.excluded_count = excluded_count;
             st.worker_status.candidate_count = candidate_count;
+            st.worker_status.diverted_a_count = div_a_cnt;
+            st.worker_status.diverted_b_count = div_b_cnt;
+            st.worker_status.lane_1_count = l1_cnt;
+            st.worker_status.lane_2_count = l2_cnt;
+            st.worker_status.lane_3_count = l3_cnt;
+            st.worker_status.lane_4_count = l4_cnt;
+            st.worker_status.lane_groups_count = l_grp_cnt;
             st.worker_status.ai_active = live_cfg.ai_enabled;
             st.worker_status.ai_model = live_cfg.ollama.model.clone();
             st.worker_status.phase = if candidate_count > 0 {
@@ -2461,16 +2733,24 @@ impl TriageEngine {
                 "idle".into()
             };
             st.worker_status.phase_message = if candidate_count == 0 {
-                format!(
-                    "Selesai menarik {fetched_count} alert ({} excluded, 0 kandidat baru).",
-                    pre.excluded_count
-                )
+                if div_a_cnt > 0 || div_b_cnt > 0 {
+                    format!(
+                        "Selesai menarik {fetched_count} alert ({excluded_count} excluded, {div_a_cnt} dialihkan A, {div_b_cnt} dialihkan B, 0 kandidat AI)."
+                    )
+                } else {
+                    format!(
+                        "Selesai menarik {fetched_count} alert ({excluded_count} excluded, 0 kandidat baru)."
+                    )
+                }
+            } else if l_grp_cnt > 0 {
+                format!("{candidate_count} alert diagregasi ke {l_grp_cnt} kelompok jalur.")
             } else {
                 format!("{candidate_count} alert kandidat siap diproses.")
             };
         }
         self.emit_worker_event().await;
 
+        let cand_days_opt = lane_out_opt.as_ref().map(|l| &l.candidate_days);
         let engine_ref = Arc::clone(self);
         let ai_out = run_ai_on_tenant_buckets(
             TenantAiRunInput {
@@ -2479,9 +2759,10 @@ impl TriageEngine {
                 misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: false,
-                by_tenant_buckets: &pre.by_tenant_buckets,
+                by_tenant_buckets: &by_tenant_buckets,
                 existing_groups: &existing_groups_snap,
                 daily_baseline: Some(&daily_baseline_snap),
+                candidate_days: cand_days_opt,
                 cancel: Some(self.poll_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -2538,7 +2819,7 @@ impl TriageEngine {
                     st.processed_alert_ids.push(h.alert_id.clone());
                 }
             }
-            for (aid, entry) in pre.newly_excluded {
+            for (aid, entry) in newly_excluded {
                 st.excluded_alert_map.insert(aid, entry);
             }
             for aid in &ai_out.dropped_alert_ids {
@@ -2551,9 +2832,24 @@ impl TriageEngine {
                 &mut st.embedding_dedup_summary,
                 ai_out.embedding_dedup_entries,
             );
+            if let Some(l_out) = lane_out_opt.take() {
+                let now_cut = now_ms();
+                merge_diverted_entries(&mut st.diverted_vuln_groups, l_out.diverted_vuln);
+                merge_diverted_entries(&mut st.diverted_agent_health_groups, l_out.diverted_health);
+                merge_lane4_seen_24h(&mut st.lane4_ip_seen_24h, l_out.batch_lane4_ips, now_cut);
+                merge_host_dpkg_hourly(&mut st.host_dpkg_hourly, l_out.batch_dpkg_by_hour);
+                merge_lane_daily_stats(
+                    &mut st.lane_daily_stats,
+                    &l_out.daily_alerts_by_lane,
+                    &l_out.daily_groups_by_lane,
+                    &l_out.daily_noise_filtered,
+                    &ai_out.auto_passed_by_day,
+                    &ai_out.llm_evaluated_by_day,
+                );
+            }
             record_daily_counts(
                 &mut st.rule_agent_daily_counts,
-                &pre.by_tenant_buckets,
+                &by_tenant_buckets,
                 &current_utc_day_key(),
             );
             trim_seen_ids(&mut st.processed_alert_ids, MAX_SEEN_IDS);
@@ -2577,25 +2873,44 @@ impl TriageEngine {
             st.worker_status.phase = "idle".into();
             st.worker_status.ai_active = final_ai_active;
             st.worker_status.ai_model = final_ai_model;
-            st.worker_status.phase_message = if ai_out.pre_direct_count > 0 || ai_out.pre_dropped_count > 0 {
-                format!(
-                    "Poll selesai: {fetched_count} alert, {} excluded, {} bypass, {} AI, {} pre-skip.",
-                    pre.excluded_count,
-                    ai_out.pre_direct_count,
-                    ai_out.analyzed_count,
-                    ai_out.pre_dropped_count
-                )
+            if !final_ai_active {
+                st.worker_status.processed_chunks = 0;
+                st.worker_status.total_chunks = 0;
+            }
+            st.worker_status.skipped_seen_count = skipped_seen_count;
+            if let Some(ref cb_err) = ai_out.circuit_breaker_error {
+                let cb_msg = format!(
+                    "Ollama/GPU tidak merespons ({cb_err}) — sisa grup diamankan sebagai Unanalyzed."
+                );
+                st.worker_status.last_error = Some(cb_msg.clone());
+                st.worker_status.phase_message = cb_msg;
             } else {
-                format!(
-                    "Poll selesai: {fetched_count} alert, {} excluded, {} dianalisis AI.",
-                    pre.excluded_count, ai_out.analyzed_count
-                )
-            };
+                st.worker_status.last_error = None;
+                st.worker_status.phase_message =
+                    if div_a_cnt > 0 || div_b_cnt > 0 || l_grp_cnt > 0 {
+                        format!(
+                            "Poll selesai: {fetched_count} alert ({l_grp_cnt} grup jalur), {excluded_count} excluded, {div_a_cnt} dialihkan A, {div_b_cnt} dialihkan B, {} lolos otomatis, {} AI.",
+                            ai_out.pre_direct_count, ai_out.analyzed_count
+                        )
+                    } else if ai_out.pre_direct_count > 0 || ai_out.pre_dropped_count > 0 {
+                        format!(
+                            "Poll selesai: {fetched_count} alert, {excluded_count} excluded, {} bypass, {} AI, {} pre-skip.",
+                            ai_out.pre_direct_count,
+                            ai_out.analyzed_count,
+                            ai_out.pre_dropped_count
+                        )
+                    } else {
+                        format!(
+                            "Poll selesai: {fetched_count} alert, {excluded_count} excluded, {} dianalisis AI.",
+                            ai_out.analyzed_count
+                        )
+                    };
+            }
             st.worker_status.active_tenant.clear();
             st.worker_status.last_duration_ms = dur;
             st.worker_status.last_success_at = Some(now_iso());
             st.worker_status.last_batch_count = fetched_count;
-            st.worker_status.last_excluded_count = pre.excluded_count;
+            st.worker_status.last_excluded_count = excluded_count;
             st.worker_status.last_analyzed_count = ai_out.analyzed_count;
             st.worker_status.pre_direct_count = ai_out.pre_direct_count;
             st.worker_status.pre_dropped_count = ai_out.pre_dropped_count;
@@ -2611,7 +2926,7 @@ impl TriageEngine {
         Ok(json!({
             "ok": true,
             "fetchedCount": fetched_count,
-            "excludedCount": pre.excluded_count,
+            "excludedCount": excluded_count,
             "analyzedCount": ai_out.analyzed_count,
             "preDirectCount": ai_out.pre_direct_count,
             "preDroppedCount": ai_out.pre_dropped_count,
@@ -2718,19 +3033,44 @@ impl TriageEngine {
         }
         self.emit_worker_event().await;
 
-        let pre = pre_group_by_tenant(
-            &all_alerts,
-            PreGroupOptions {
-                skip_seen: false,
-                mutate_exclusions: false,
-                tenant_filter: "",
-                seen_ids: None,
-                excluded_ids: None,
-                tenant_mapping: &cfg.wazuh.tenant_mapping,
-                known_tenants: &cfg.known_tenants,
-                exclusion_rules: &cfg.exclusion_rules,
-            },
-        );
+        let (re_buckets, re_days) = if cfg.lane_routing.enabled {
+            let (l4_snap, dpkg_snap) = {
+                let st = self.state.read().await;
+                (st.lane4_ip_seen_24h.clone(), st.host_dpkg_hourly.clone())
+            };
+            let l_out = route_and_aggregate_lanes(
+                &all_alerts,
+                LaneRouteOptions {
+                    skip_seen: false,
+                    tenant_filter: "",
+                    seen_ids: None,
+                    excluded_ids: None,
+                    tenant_mapping: &cfg.wazuh.tenant_mapping,
+                    known_tenants: &cfg.known_tenants,
+                    exclusion_rules: &cfg.exclusion_rules,
+                    lane_cfg: &cfg.lane_routing,
+                    existing_lane4_ips: &l4_snap,
+                    existing_host_dpkg: &dpkg_snap,
+                    now_ms_val: now_ms(),
+                },
+            );
+            (l_out.by_tenant_buckets, Some(l_out.candidate_days))
+        } else {
+            let pre = pre_group_by_tenant(
+                &all_alerts,
+                PreGroupOptions {
+                    skip_seen: false,
+                    mutate_exclusions: false,
+                    tenant_filter: "",
+                    seen_ids: None,
+                    excluded_ids: None,
+                    tenant_mapping: &cfg.wazuh.tenant_mapping,
+                    known_tenants: &cfg.known_tenants,
+                    exclusion_rules: &cfg.exclusion_rules,
+                },
+            );
+            (pre.by_tenant_buckets, None)
+        };
 
         let engine_ref = Arc::clone(self);
         let ai_out = run_ai_on_tenant_buckets(
@@ -2740,9 +3080,10 @@ impl TriageEngine {
                 misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: true,
-                by_tenant_buckets: &pre.by_tenant_buckets,
+                by_tenant_buckets: &re_buckets,
                 existing_groups: &analyzed_existing,
                 daily_baseline: None,
+                candidate_days: re_days.as_ref(),
                 cancel: Some(self.poll_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -2811,6 +3152,15 @@ impl TriageEngine {
                 st.worker_status.ai_model = final_ai_model;
                 st.worker_status.active_tenant.clear();
                 st.worker_status.last_duration_ms = (now_ms() - started).max(0);
+                if let Some(ref cb_err) = ai_out.circuit_breaker_error {
+                    let cb_msg = format!(
+                        "Ollama/GPU tidak merespons ({cb_err}) — sisa grup diamankan sebagai Unanalyzed."
+                    );
+                    st.worker_status.last_error = Some(cb_msg.clone());
+                    st.worker_status.phase_message = cb_msg;
+                } else {
+                    st.worker_status.last_error = None;
+                }
             }
             self.emit_worker_event().await;
             self.emit_batch24h_event().await;
@@ -2842,9 +3192,18 @@ impl TriageEngine {
                 st.worker_status.pre_direct_count = ai_out.pre_direct_count;
                 st.worker_status.pre_dropped_count = ai_out.pre_dropped_count;
                 st.worker_status.embedding_dedup_saved = ai_out.embedding_dedup_saved;
-                st.worker_status.phase_message = format!(
-                    "Analisis ulang selesai: {analyzed_alerts} alert berhasil dianalisis."
-                );
+                if let Some(ref cb_err) = ai_out.circuit_breaker_error {
+                    let cb_msg = format!(
+                        "Ollama/GPU tidak merespons ({cb_err}) — sisa grup diamankan sebagai Unanalyzed."
+                    );
+                    st.worker_status.last_error = Some(cb_msg.clone());
+                    st.worker_status.phase_message = cb_msg;
+                } else {
+                    st.worker_status.last_error = None;
+                    st.worker_status.phase_message = format!(
+                        "Analisis ulang selesai: {analyzed_alerts} alert berhasil dianalisis."
+                    );
+                }
                 self.save_state(&st).await;
             }
             self.emit_worker_event().await;
@@ -3035,21 +3394,49 @@ impl TriageEngine {
 
         let live_cfg = self.config.read().await.clone();
         let fetched_count = wazuh_res.hits.len();
-        let pre = pre_group_by_tenant(
-            &wazuh_res.hits,
-            PreGroupOptions {
-                skip_seen: false,
-                mutate_exclusions: false,
-                tenant_filter: tenant_filter.as_deref().unwrap_or(""),
-                seen_ids: None,
-                excluded_ids: None,
-                tenant_mapping: &live_cfg.wazuh.tenant_mapping,
-                known_tenants: &live_cfg.known_tenants,
-                exclusion_rules: &live_cfg.exclusion_rules,
-            },
-        );
-        let total_candidates: usize = pre
-            .by_tenant_buckets
+        let (b24_excluded, b24_buckets, b24_days) = if live_cfg.lane_routing.enabled {
+            let (l4_snap, dpkg_snap) = {
+                let st = self.state.read().await;
+                (st.lane4_ip_seen_24h.clone(), st.host_dpkg_hourly.clone())
+            };
+            let l_out = route_and_aggregate_lanes(
+                &wazuh_res.hits,
+                LaneRouteOptions {
+                    skip_seen: false,
+                    tenant_filter: tenant_filter.as_deref().unwrap_or(""),
+                    seen_ids: None,
+                    excluded_ids: None,
+                    tenant_mapping: &live_cfg.wazuh.tenant_mapping,
+                    known_tenants: &live_cfg.known_tenants,
+                    exclusion_rules: &live_cfg.exclusion_rules,
+                    lane_cfg: &live_cfg.lane_routing,
+                    existing_lane4_ips: &l4_snap,
+                    existing_host_dpkg: &dpkg_snap,
+                    now_ms_val: now_ms(),
+                },
+            );
+            (
+                l_out.excluded_count,
+                l_out.by_tenant_buckets,
+                Some(l_out.candidate_days),
+            )
+        } else {
+            let pre = pre_group_by_tenant(
+                &wazuh_res.hits,
+                PreGroupOptions {
+                    skip_seen: false,
+                    mutate_exclusions: false,
+                    tenant_filter: tenant_filter.as_deref().unwrap_or(""),
+                    seen_ids: None,
+                    excluded_ids: None,
+                    tenant_mapping: &live_cfg.wazuh.tenant_mapping,
+                    known_tenants: &live_cfg.known_tenants,
+                    exclusion_rules: &live_cfg.exclusion_rules,
+                },
+            );
+            (pre.excluded_count, pre.by_tenant_buckets, None)
+        };
+        let total_candidates: usize = b24_buckets
             .values()
             .flat_map(|m| m.values())
             .map(|c| c.alerts.len())
@@ -3058,7 +3445,7 @@ impl TriageEngine {
         {
             let mut b = self.batch24h.write().await;
             b.job.fetched_count = fetched_count;
-            b.job.excluded_count = pre.excluded_count;
+            b.job.excluded_count = b24_excluded;
             b.job.total_candidates = total_candidates;
             b.job.phase = if total_candidates > 0 {
                 if live_cfg.ai_enabled {
@@ -3072,8 +3459,7 @@ impl TriageEngine {
             b.job.percent = if total_candidates > 0 { 25 } else { 100 };
             b.job.message = if total_candidates == 0 {
                 format!(
-                    "Selesai · 0 grup dari {fetched_count} alert (Excluded: {})",
-                    pre.excluded_count
+                    "Selesai · 0 grup dari {fetched_count} alert (Excluded: {b24_excluded})"
                 )
             } else {
                 format!("Menganalisis {total_candidates} alert kandidat...")
@@ -3103,9 +3489,10 @@ impl TriageEngine {
                 misp_client: &self.misp,
                 config_lock: &self.config,
                 force_ai: false,
-                by_tenant_buckets: &pre.by_tenant_buckets,
+                by_tenant_buckets: &b24_buckets,
                 existing_groups: &[],
                 daily_baseline: None,
+                candidate_days: b24_days.as_ref(),
                 cancel: Some(self.batch24h_cancel_signal(run_epoch)),
             },
             move |prog| {
@@ -3147,17 +3534,26 @@ impl TriageEngine {
             b.job.percent = 100;
             b.job.current_tenant = None;
             b.job.finished_at = Some(now_iso());
-            b.job.message = if live_ai_enabled {
-                format!(
-                    "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {})",
-                    pre.excluded_count
-                )
+            if let Some(ref cb_err) = ai_out.circuit_breaker_error {
+                let cb_msg = format!(
+                    "Ollama/GPU tidak merespons ({cb_err}) — sisa grup diamankan sebagai Unanalyzed."
+                );
+                b.job.error = Some(cb_msg.clone());
+                b.job.message = format!(
+                    "Selesai parsial · {groups_len} grup dari {fetched_count} alert (Ollama/GPU berhenti: {cb_err})"
+                );
             } else {
-                format!(
-                    "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {} · AI OFF)",
-                    pre.excluded_count
-                )
-            };
+                b.job.error = None;
+                b.job.message = if live_ai_enabled {
+                    format!(
+                        "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {b24_excluded})"
+                    )
+                } else {
+                    format!(
+                        "Selesai · {groups_len} grup dari {fetched_count} alert (Excluded: {b24_excluded} · AI OFF)"
+                    )
+                };
+            }
             self.save_batch24h(&b).await;
         }
         self.emit_batch24h_event().await;
@@ -3379,6 +3775,74 @@ impl TriageEngine {
             Ok(json!({
                 "ok": true,
                 "dismissedGroups": dismissed_groups,
+                "snapshot": snap,
+            }))
+        }
+    }
+
+    pub async fn update_groups_verdict(
+        &self,
+        is_queue: bool,
+        group_ids: &[String],
+        verdict: &str,
+    ) -> Result<Value, AppError> {
+        let normalized = verdict.trim().to_ascii_uppercase();
+        if !matches!(
+            normalized.as_str(),
+            "TRUE_POSITIVE" | "NEEDS_REVIEW" | "FALSE_POSITIVE"
+        ) {
+            return Err(AppError::bad_request(
+                "Outcome harus TRUE_POSITIVE, NEEDS_REVIEW, atau FALSE_POSITIVE.",
+            ));
+        }
+
+        let id_set: HashSet<String> = group_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if id_set.is_empty() {
+            return Err(AppError::bad_request(
+                "Pilih minimal 1 grup untuk diubah outcome-nya.",
+            ));
+        }
+
+        let updated = if is_queue {
+            let mut st = self.state.write().await;
+            let cnt = apply_verdict_to_groups(&mut st.groups, &id_set, &normalized);
+            if cnt == 0 {
+                return Err(AppError::not_found("Grup tidak ditemukan di antrean."));
+            }
+            self.save_state(&st).await;
+            cnt
+        } else {
+            let mut b = self.batch24h.write().await;
+            let cnt = apply_verdict_to_groups(&mut b.groups, &id_set, &normalized);
+            if cnt == 0 {
+                return Err(AppError::not_found(
+                    "Grup tidak ditemukan di daftar Tarik 24 Jam.",
+                ));
+            }
+            self.save_batch24h(&b).await;
+            cnt
+        };
+
+        if is_queue {
+            self.emit_state_event().await;
+            let snap = self.get_queue_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "verdict": normalized,
+                "updatedGroups": updated,
+                "snapshot": snap,
+            }))
+        } else {
+            self.emit_batch24h_event().await;
+            let snap = self.get_batch24h_snapshot(QueueFilters::default()).await;
+            Ok(json!({
+                "ok": true,
+                "verdict": normalized,
+                "updatedGroups": updated,
                 "snapshot": snap,
             }))
         }
@@ -4711,6 +5175,79 @@ impl TriageEngine {
         })
     }
 
+    pub async fn get_diverted_group_detail(
+        &self,
+        lane: &str,
+        key: &str,
+    ) -> Result<DivertedGroupDetailResponse, AppError> {
+        let target_key = key.trim();
+        if target_key.is_empty() {
+            return Err(AppError::bad_request("Parameter key wajib diisi."));
+        }
+        let lane_norm = lane.trim().to_ascii_lowercase();
+        let mut entry = {
+            let st = self.state.read().await;
+            match lane_norm.as_str() {
+                "diverted_a" => st.diverted_vuln_groups.get(target_key).cloned(),
+                "diverted_b" => st.diverted_agent_health_groups.get(target_key).cloned(),
+                _ => st
+                    .diverted_vuln_groups
+                    .get(target_key)
+                    .or_else(|| st.diverted_agent_health_groups.get(target_key))
+                    .cloned(),
+            }
+            .ok_or_else(|| AppError::not_found("Entri jalur dialihkan tidak ditemukan."))?
+        };
+        let alerts = std::mem::take(&mut entry.sample_alerts);
+        entry.sample_count = alerts.len().max(entry.sample_count);
+        Ok(DivertedGroupDetailResponse {
+            ok: true,
+            entry,
+            alerts,
+        })
+    }
+
+    pub async fn export_diverted_groups(&self, lane: &str) -> Value {
+        let st = self.state.read().await;
+        let lane_norm = lane.trim().to_ascii_lowercase();
+        let strip = |map: &BTreeMap<String, DivertedGroupEntry>| -> Vec<DivertedGroupEntry> {
+            let mut list: Vec<DivertedGroupEntry> = map
+                .values()
+                .cloned()
+                .map(|mut e| {
+                    e.sample_count = e.sample_alerts.len().max(e.sample_count);
+                    e.sample_alerts.clear();
+                    e
+                })
+                .collect();
+            list.sort_by(|a, b| {
+                b.bucket_label
+                    .cmp(&a.bucket_label)
+                    .then_with(|| b.alert_count.cmp(&a.alert_count))
+            });
+            list
+        };
+        let vuln_groups = if lane_norm == "diverted_b" {
+            Vec::new()
+        } else {
+            strip(&st.diverted_vuln_groups)
+        };
+        let agent_health_groups = if lane_norm == "diverted_a" {
+            Vec::new()
+        } else {
+            strip(&st.diverted_agent_health_groups)
+        };
+        json!({
+            "ok": true,
+            "generatedAt": now_iso(),
+            "lane": if lane_norm.is_empty() { "all".to_owned() } else { lane_norm },
+            "vulnerabilityReportCount": vuln_groups.len(),
+            "vulnerabilityReport": vuln_groups,
+            "agentHealthNotificationCount": agent_health_groups.len(),
+            "agentHealthNotifications": agent_health_groups,
+        })
+    }
+
     pub fn normalize_tenant(raw: &str) -> String {
         normalize_tenant_scope(raw)
     }
@@ -4857,4 +5394,263 @@ fn merge_embedding_dedup_entries(
             map.remove(&k);
         }
     }
+}
+
+fn merge_diverted_entries(
+    map: &mut BTreeMap<String, DivertedGroupEntry>,
+    incoming: Vec<DivertedGroupEntry>,
+) {
+    for mut inc in incoming {
+        match map.get_mut(&inc.key) {
+            Some(existing) => {
+                existing.alert_count = existing.alert_count.saturating_add(inc.alert_count);
+                existing.max_rule_level = existing.max_rule_level.max(inc.max_rule_level);
+                for (rid, cnt) in inc.rule_counts {
+                    *existing.rule_counts.entry(rid).or_insert(0) += cnt;
+                }
+                for desc in inc.rule_descriptions {
+                    if !desc.is_empty()
+                        && !existing.rule_descriptions.contains(&desc)
+                        && existing.rule_descriptions.len() < 10
+                    {
+                        existing.rule_descriptions.push(desc);
+                    }
+                }
+                if let Some(ref fs) = inc.first_seen
+                    && existing.first_seen.as_ref().is_none_or(|cur| fs < cur)
+                {
+                    existing.first_seen = Some(fs.clone());
+                }
+                if let Some(ref ls) = inc.last_seen
+                    && existing.last_seen.as_ref().is_none_or(|cur| ls > cur)
+                {
+                    existing.last_seen = Some(ls.clone());
+                }
+                for uv in inc.unique_values {
+                    if existing.unique_values.len() >= 10 {
+                        break;
+                    }
+                    if !uv.is_empty() && !existing.unique_values.contains(&uv) {
+                        existing.unique_values.push(uv);
+                    }
+                }
+                if !inc.sample_alerts.is_empty() {
+                    let mut seen_ids: HashSet<String> = existing
+                        .sample_alerts
+                        .iter()
+                        .map(|a| a.alert_id.clone())
+                        .collect();
+                    for al in inc.sample_alerts {
+                        if seen_ids.insert(al.alert_id.clone()) {
+                            existing.sample_alerts.push(al);
+                        }
+                    }
+                    if existing.sample_alerts.len() > MAX_DIVERTED_SAMPLE_ALERTS {
+                        let drop_n = existing.sample_alerts.len() - MAX_DIVERTED_SAMPLE_ALERTS;
+                        existing.sample_alerts.drain(0..drop_n);
+                    }
+                }
+                existing.sample_count = existing.sample_alerts.len().max(existing.sample_count);
+            }
+            None => {
+                if inc.sample_alerts.len() > MAX_DIVERTED_SAMPLE_ALERTS {
+                    let drop_n = inc.sample_alerts.len() - MAX_DIVERTED_SAMPLE_ALERTS;
+                    inc.sample_alerts.drain(0..drop_n);
+                }
+                inc.sample_count = inc.sample_alerts.len().max(inc.sample_count);
+                map.insert(inc.key.clone(), inc);
+            }
+        }
+    }
+    if map.len() > MAX_DIVERTED_ENTRIES {
+        let mut keys_ranked: Vec<(String, String, usize)> = map
+            .values()
+            .map(|e| (e.key.clone(), e.bucket_label.clone(), e.alert_count))
+            .collect();
+        keys_ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let drop_n = map.len() - MAX_DIVERTED_ENTRIES;
+        for (k, _, _) in keys_ranked.into_iter().take(drop_n) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn merge_lane4_seen_24h(
+    map: &mut BTreeMap<String, i64>,
+    incoming: BTreeMap<String, i64>,
+    now_cut_ms: i64,
+) {
+    let min_keep = now_cut_ms - 24 * 60 * 60 * 1000;
+    for (k, ts) in incoming {
+        let cur = map.entry(k).or_insert(ts);
+        if ts > *cur {
+            *cur = ts;
+        }
+    }
+    map.retain(|_, ts| *ts >= min_keep);
+}
+
+fn merge_host_dpkg_hourly(
+    map: &mut BTreeMap<String, Vec<String>>,
+    incoming: BTreeMap<String, Vec<String>>,
+) {
+    for (k, pkgs) in incoming {
+        let list = map.entry(k).or_default();
+        for p in pkgs {
+            if !list.contains(&p) {
+                list.push(p);
+            }
+        }
+    }
+    if map.len() > 1000 {
+        let keys_drop: Vec<String> = map.keys().take(map.len() - 1000).cloned().collect();
+        for k in keys_drop {
+            map.remove(&k);
+        }
+    }
+}
+
+fn merge_lane_daily_stats(
+    map: &mut BTreeMap<String, LaneDailyStat>,
+    alerts_by_lane: &BTreeMap<String, BTreeMap<String, usize>>,
+    groups_by_lane: &BTreeMap<String, BTreeMap<String, usize>>,
+    noise_filtered: &BTreeMap<String, usize>,
+    auto_passed_by_day: &BTreeMap<String, usize>,
+    llm_evaluated_by_day: &BTreeMap<String, usize>,
+) {
+    for (day, lanes) in alerts_by_lane {
+        let row = map.entry(day.clone()).or_insert_with(|| LaneDailyStat {
+            date: day.clone(),
+            ..LaneDailyStat::default()
+        });
+        for (lane, cnt) in lanes {
+            *row.alerts_by_lane.entry(lane.clone()).or_insert(0) += *cnt;
+        }
+    }
+    for (day, lanes) in groups_by_lane {
+        let row = map.entry(day.clone()).or_insert_with(|| LaneDailyStat {
+            date: day.clone(),
+            ..LaneDailyStat::default()
+        });
+        for (lane, cnt) in lanes {
+            *row.groups_by_lane.entry(lane.clone()).or_insert(0) += *cnt;
+        }
+    }
+    for (day, cnt) in noise_filtered {
+        let row = map.entry(day.clone()).or_insert_with(|| LaneDailyStat {
+            date: day.clone(),
+            ..LaneDailyStat::default()
+        });
+        row.noise_filtered_alerts += *cnt;
+    }
+    for (day, cnt) in auto_passed_by_day {
+        let row = map.entry(day.clone()).or_insert_with(|| LaneDailyStat {
+            date: day.clone(),
+            ..LaneDailyStat::default()
+        });
+        row.auto_passed_groups += *cnt;
+    }
+    for (day, cnt) in llm_evaluated_by_day {
+        let row = map.entry(day.clone()).or_insert_with(|| LaneDailyStat {
+            date: day.clone(),
+            ..LaneDailyStat::default()
+        });
+        row.llm_evaluated_groups += *cnt;
+    }
+    while map.len() > MAX_LANE_DAILY_DAYS {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+pub fn resolve_dynamic_diptera_url(raw: &str, request_host: Option<&str>) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host = request_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1");
+    if trimmed.starts_with(':') {
+        return format!("http://{host}{trimmed}");
+    }
+    if trimmed.contains("{host}") {
+        return trimmed.replace("{host}", host);
+    }
+    trimmed.to_owned()
+}
+
+fn apply_verdict_to_groups(
+    groups: &mut [TriageGroup],
+    id_set: &HashSet<String>,
+    normalized_verdict: &str,
+) -> usize {
+    let mut updated = 0usize;
+    for grp in groups.iter_mut() {
+        if id_set.contains(&grp.group_id) {
+            grp.verdict = normalized_verdict.to_owned();
+            grp.unanalyzed = false;
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub fn validate_http_url_optional(
+    raw: &str,
+    field_name: &str,
+    allow_port_shorthand: bool,
+) -> Result<String, AppError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if allow_port_shorthand
+        && let Some(port_part) = trimmed.strip_prefix(':')
+        && port_part.parse::<u16>().is_ok_and(|p| p > 0)
+    {
+        return Ok(trimmed.to_owned());
+    }
+    let sample = if allow_port_shorthand && trimmed.contains("{host}") {
+        trimmed.replace("{host}", "placeholder.invalid")
+    } else {
+        trimmed.to_owned()
+    };
+    let parsed = url::Url::parse(&sample).map_err(|_| {
+        AppError::bad_request(format!(
+            "{field_name} harus berupa URL http:// atau https:// yang valid."
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AppError::bad_request(format!(
+            "{field_name} harus berupa URL http:// atau https:// yang valid."
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a.trim()) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b.trim()) else {
+        return false;
+    };
+    let Some(ha) = ua.host_str() else {
+        return false;
+    };
+    let Some(hb) = ub.host_str() else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ha.eq_ignore_ascii_case(hb)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+fn same_pg_endpoint(h1: &str, p1: u16, h2: &str, p2: u16) -> bool {
+    h1.trim().eq_ignore_ascii_case(h2.trim()) && p1 == p2
 }

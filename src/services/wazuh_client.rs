@@ -91,7 +91,9 @@ pub async fn request_json(
     }
 
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(allow_self_signed)
+        .connect_timeout(Duration::from_millis(timeout_ms.clamp(2_000, 10_000)))
         .timeout(Duration::from_millis(timeout_ms.max(1000)))
         .build()
         .map_err(|e| AppError::with_status(500, format!("HTTP client error: {e}")))?;

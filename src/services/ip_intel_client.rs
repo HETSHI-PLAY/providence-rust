@@ -972,6 +972,8 @@ fn is_usable_sidecar_cache(doc: &Value) -> bool {
         || obj
             .get("composite_score")
             .or_else(|| obj.get("compositeScore"))
+            .or_else(|| obj.get("risk_score"))
+            .or_else(|| obj.get("riskScore"))
             .is_some_and(|v| !v.is_null())
         || (!placeholder
             && obj
@@ -1242,7 +1244,10 @@ pub fn parse_ip_intel_record_with_source(
     };
 
     if !is_pure_cdn_edge {
-        if let Some(db_score) = pick_i64(&docs, &["composite_score", "compositeScore"]) {
+        if let Some(db_score) = pick_i64(
+            &docs,
+            &["composite_score", "compositeScore", "risk_score", "riskScore"],
+        ) {
             composite_score = db_score.clamp(0, 100);
             if outcome_has_critical && db_has_critical != Some(true) {
                 composite_score = (composite_score + 35).min(100);

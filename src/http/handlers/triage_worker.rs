@@ -3,11 +3,15 @@ use std::sync::Arc;
 use laravel::container::Inject;
 use laravel::http::sse::{Event, EventStream};
 use laravel::http::{Request, Response};
+use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::http::handlers::{app_error_response, json_ok, parse_json_value, parse_query_map};
+use crate::http::handlers::{
+    app_error_response, json_ok, parse_json_value, parse_query_map, wants_ssr,
+};
 use crate::services::triage::TriageEngine;
 use crate::services::triage::models::{LiveFeedQuery, QueueFilters};
+use crate::views::triage_stats;
 
 pub async fn worker_control(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let body = match parse_json_value(&request) {
@@ -39,8 +43,20 @@ pub async fn queue(engine: Inject<Arc<TriageEngine>>, request: Request) -> Respo
     }
 }
 
-pub async fn stats(engine: Inject<Arc<TriageEngine>>) -> Response {
-    json_ok(engine.get_triage_stats().await)
+pub async fn stats(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let data = engine.get_triage_stats().await;
+    if !wants_ssr(&request) {
+        return json_ok(data);
+    }
+    let ssr = json!({
+        "tenantRowsHtml": triage_stats::render_tenant_rows(&data.per_tenant),
+        "topExcludedRowsHtml": triage_stats::render_top_excluded_rows(&data.top_excluded_rules),
+    });
+    let mut val = serde_json::to_value(&data).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ssr".into(), ssr);
+    }
+    json_ok(val)
 }
 
 pub async fn live(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {

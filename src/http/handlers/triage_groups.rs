@@ -51,6 +51,17 @@ struct DismissInput {
     verdict: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetVerdictInput {
+    #[serde(default)]
+    group_ids: Vec<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    verdict: String,
+}
+
 pub async fn merge(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let body: MergeInput = match parse_json_body_as(&request) {
         Ok(v) => v,
@@ -114,6 +125,24 @@ pub async fn dismiss(engine: Inject<Arc<TriageEngine>>, request: Request) -> Res
     }
 }
 
+pub async fn set_verdict(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body: SetVerdictInput = match parse_json_body_as(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    let mut gids = body.group_ids;
+    if gids.is_empty()
+        && let Some(gid) = body.group_id
+        && !gid.trim().is_empty()
+    {
+        gids.push(gid);
+    }
+    match engine.update_groups_verdict(true, &gids, &body.verdict).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
 pub async fn ignore_exclude(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let body: IgnoreAndExcludeInput = match parse_json_body_as(&request) {
         Ok(v) => v,
@@ -159,6 +188,22 @@ pub async fn embedding_dedup_detail(engine: Inject<Arc<TriageEngine>>, request: 
         Ok(res) => json_ok(res),
         Err(err) => app_error_response(err),
     }
+}
+
+pub async fn diverted_group_detail(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let lane = q.get("lane").cloned().unwrap_or_default();
+    let key = q.get("key").cloned().unwrap_or_default();
+    match engine.get_diverted_group_detail(&lane, &key).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn export_diverted_groups(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let q = parse_query_map(&request);
+    let lane = q.get("lane").cloned().unwrap_or_default();
+    json_ok(engine.export_diverted_groups(&lane).await)
 }
 
 pub async fn reset(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {

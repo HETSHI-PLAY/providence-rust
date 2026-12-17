@@ -66,7 +66,10 @@ impl MispClient {
     }
 
     fn build_http_client(allow_self_signed: bool, timeout_sec: u64) -> Result<Client, AppError> {
-        let mut builder = Client::builder().timeout(Duration::from_secs(timeout_sec.clamp(2, 30)));
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(timeout_sec.clamp(2, 30)));
         if allow_self_signed {
             builder = builder.danger_accept_invalid_certs(true);
         }

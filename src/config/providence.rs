@@ -26,6 +26,9 @@ pub struct ProvidenceConfig {
     #[env(with = known_tenants_from_env)]
     pub known_tenants: Vec<String>,
 
+    #[env(with = trusted_proxies_from_env)]
+    pub trusted_proxies: Vec<String>,
+
     #[env(with = has_pg_config_from_env, default = false)]
     pub has_pg_config: bool,
 
@@ -37,6 +40,9 @@ pub struct ProvidenceConfig {
 
     #[env(with = cookie_secure_from_env, default = false)]
     pub cookie_secure: bool,
+
+    #[env(with = cookie_secure_auto_from_env, default = false)]
+    pub cookie_secure_auto: bool,
 
     #[env(with = admin_username_from_env, default = "admin")]
     pub admin_username: String,
@@ -173,6 +179,18 @@ fn known_tenants_from_env(env: &Env) -> Option<Vec<String>> {
     }
 }
 
+fn trusted_proxies_from_env(env: &Env) -> Option<Vec<String>> {
+    let parsed = env
+        .get::<String>("TRUSTED_PROXIES")
+        .map(|s| parse_json_or_csv_list(&s))
+        .unwrap_or_default();
+    if parsed.is_empty() {
+        Some(vec!["127.0.0.1".to_owned(), "::1".to_owned()])
+    } else {
+        Some(parsed)
+    }
+}
+
 fn has_pg_config_from_env(env: &Env) -> Option<bool> {
     Some(has_postgres_config(env))
 }
@@ -194,6 +212,11 @@ fn session_ttl_hours_from_env(env: &Env) -> Option<u64> {
 
 fn cookie_secure_from_env(env: &Env) -> Option<bool> {
     env.get::<String>("COOKIE_SECURE").map(|s| parse_bool_str(&s))
+}
+
+fn cookie_secure_auto_from_env(env: &Env) -> Option<bool> {
+    env.get::<String>("COOKIE_SECURE")
+        .map(|s| s.trim().eq_ignore_ascii_case("auto"))
 }
 
 fn admin_username_from_env(env: &Env) -> Option<String> {

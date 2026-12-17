@@ -123,6 +123,7 @@ pub struct PreGroupOptions<'a> {
 }
 
 pub struct PreGroupOutput {
+    pub already_seen_count: usize,
     pub excluded_count: usize,
     pub by_tenant_buckets: TriageBuckets,
     pub newly_excluded: Vec<(String, ExcludedAlertEntry)>,
@@ -130,6 +131,7 @@ pub struct PreGroupOutput {
 
 pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> PreGroupOutput {
     let tenant_filter = opts.tenant_filter.trim().to_ascii_lowercase();
+    let mut already_seen_count = 0usize;
     let mut excluded_count = 0usize;
     let mut by_tenant_buckets: TriageBuckets = BTreeMap::new();
     let mut newly_excluded = Vec::new();
@@ -142,6 +144,7 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
                 .excluded_ids
                 .is_some_and(|m| m.contains_key(id.as_str()));
             if is_seen || is_excl {
+                already_seen_count += 1;
                 continue;
             }
         }
@@ -231,6 +234,14 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
             pre_score: None,
             pre_score_route: None,
             score_signals: Vec::new(),
+            lane: None,
+            lane_group_key: None,
+            rule_counts: BTreeMap::new(),
+            unique_values: Vec::new(),
+            dpkg_same_hour: Vec::new(),
+            ip_also_in_lane4: false,
+            misp_match: false,
+            misp_details: Vec::new(),
             agent_keys: HashSet::new(),
             ip_keys: HashSet::new(),
             sample_keys: HashSet::new(),
@@ -319,6 +330,7 @@ pub fn pre_group_by_tenant(hits: &[AlertWrapper], opts: PreGroupOptions<'_>) -> 
     }
 
     PreGroupOutput {
+        already_seen_count,
         excluded_count,
         by_tenant_buckets,
         newly_excluded,
@@ -556,6 +568,36 @@ pub fn merge_alert_wrappers_into_group(target: &mut TriageGroup, incoming: &Tria
     target.max_rule_level = target.max_rule_level.max(incoming.max_rule_level);
     target.severity_label = severity_label(target.max_rule_level).to_owned();
     target.alert_count = target.alerts.len();
+
+    if target.lane.is_none() && incoming.lane.is_some() {
+        target.lane = incoming.lane.clone();
+    }
+    if target.lane_group_key.is_none() && incoming.lane_group_key.is_some() {
+        target.lane_group_key = incoming.lane_group_key.clone();
+    }
+    for (rid, cnt) in &incoming.rule_counts {
+        *target.rule_counts.entry(rid.clone()).or_insert(0) += *cnt;
+    }
+    for val in &incoming.unique_values {
+        if target.unique_values.len() >= 10 {
+            break;
+        }
+        if !target.unique_values.contains(val) {
+            target.unique_values.push(val.clone());
+        }
+    }
+    for pkg in &incoming.dpkg_same_hour {
+        if !target.dpkg_same_hour.contains(pkg) {
+            target.dpkg_same_hour.push(pkg.clone());
+        }
+    }
+    target.ip_also_in_lane4 |= incoming.ip_also_in_lane4;
+    target.misp_match |= incoming.misp_match;
+    for md in &incoming.misp_details {
+        if !target.misp_details.contains(md) {
+            target.misp_details.push(md.clone());
+        }
+    }
 
     let mut times: Vec<(i64, String)> = target
         .alerts
@@ -1028,6 +1070,14 @@ pub fn split_group_alerts_in_list(
         pre_score_route: source_group.pre_score_route.clone(),
         score_signals: source_group.score_signals.clone(),
         rules_version: source_group.rules_version.clone(),
+        lane: source_group.lane.clone(),
+        lane_group_key: source_group.lane_group_key.clone(),
+        rule_counts: BTreeMap::new(),
+        unique_values: source_group.unique_values.clone(),
+        dpkg_same_hour: source_group.dpkg_same_hour.clone(),
+        ip_also_in_lane4: source_group.ip_also_in_lane4,
+        misp_match: source_group.misp_match,
+        misp_details: source_group.misp_details.clone(),
         alerts: moved,
     };
     recompute_group_metadata(&mut new_group);

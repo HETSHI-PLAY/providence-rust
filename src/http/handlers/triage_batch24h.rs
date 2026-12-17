@@ -51,6 +51,17 @@ struct DismissInput {
     verdict: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetVerdictInput {
+    #[serde(default)]
+    group_ids: Vec<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    verdict: String,
+}
+
 pub async fn snapshot(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
     let qmap = parse_query_map(&request);
     let compact = matches!(qmap.get("compact").map(String::as_str), Some("1" | "true"));
@@ -143,6 +154,24 @@ pub async fn dismiss(engine: Inject<Arc<TriageEngine>>, request: Request) -> Res
         gids.push(gid);
     }
     match engine.dismiss_groups(false, &gids, &body.verdict).await {
+        Ok(res) => json_ok(res),
+        Err(err) => app_error_response(err),
+    }
+}
+
+pub async fn set_verdict(engine: Inject<Arc<TriageEngine>>, request: Request) -> Response {
+    let body: SetVerdictInput = match parse_json_body_as(&request) {
+        Ok(v) => v,
+        Err(e) => return app_error_response(e),
+    };
+    let mut gids = body.group_ids;
+    if gids.is_empty()
+        && let Some(gid) = body.group_id
+        && !gid.trim().is_empty()
+    {
+        gids.push(gid);
+    }
+    match engine.update_groups_verdict(false, &gids, &body.verdict).await {
         Ok(res) => json_ok(res),
         Err(err) => app_error_response(err),
     }

@@ -6,12 +6,19 @@
 /public/hot
 /bootstrap/ssr
 
-# Local data and environment
+# Local data, secrets, and artifacts
 /data
+/design
 .env
 .env.*
 !.env.example
 /.cargo/config.local.toml
+*.csv
+*.db
+*.sqlite*
+*.log
+*.key
+*.pem
 
 # Repository metadata and local notes
 /.git
